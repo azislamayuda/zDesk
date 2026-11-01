@@ -7,9 +7,12 @@ CollectMode=inactive-or-failed
 [Service]
 Type=exec
 ExecCondition=%h/.local/lib/zdesk/login-guard.sh check
+# Wait for GNOME to report that the session is fully started instead of a
+# fixed delay. Usually this takes a few seconds; see login-guard.sh.
+ExecStartPre=%h/.local/lib/zdesk/login-guard.sh wait-ready
 ExecStartPre=%h/.local/lib/zdesk/login-guard.sh arm
 ExecStart=%h/.local/bin/zdesk
 ExecStopPost=%h/.local/lib/zdesk/login-guard.sh stopped
 Restart=no
-TimeoutStartSec=75s
+TimeoutStartSec=150s
 TimeoutStopSec=5s

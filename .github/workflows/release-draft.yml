@@ -1,0 +1,129 @@
+name: zDesk Draft Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - settings/Cargo.toml
+      - .github/workflows/release-draft.yml
+  workflow_dispatch:
+
+concurrency:
+  group: zdesk-draft-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Detect version bump
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    outputs:
+      run_release: ${{ steps.version.outputs.run_release }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate version and determine trigger
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, subprocess, tomllib
+          main = tomllib.loads(pathlib.Path('Cargo.toml').read_text())['package']['version']
+          settings = tomllib.loads(pathlib.Path('settings/Cargo.toml').read_text())['package']['version']
+          if main != settings or re.fullmatch(r'\d+\.\d+\.\d+', main) is None:
+              raise SystemExit(f'Package versions mismatch/invalid: main={main}, settings={settings}')
+          if not pathlib.Path('CHANGELOG.md').read_text().count(f'## {main}\n'):
+              raise SystemExit('Missing CHANGELOG entry for current version')
+          should_run = os.environ['EVENT_NAME'] == 'workflow_dispatch'
+          if os.environ['EVENT_NAME'] == 'push':
+              before = os.environ.get('PUSH_BEFORE', '')
+              if before and before != '0' * 40:
+                  previous = subprocess.run(['git', 'show', f'{before}:Cargo.toml'], capture_output=True, text=True)
+                  if previous.returncode == 0:
+                      old = tomllib.loads(previous.stdout)['package']['version']
+                      should_run = old != main
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print(f'tag=v{main}', file=out)
+              print(f'run_release={str(should_run).lower()}', file=out)
+          print(f'Current version: {main}; release validation required: {should_run}')
+          PY
+
+  validate-and-draft:
+    name: Validate and create draft
+    needs: detect
+    if: needs.detect.outputs.run_release == 'true'
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install GTK4 and libadwaita build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libgtk-4-dev libadwaita-1-dev
+          pkg-config --atleast-version=1.9 libadwaita-1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Verify formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path settings/Cargo.toml --all -- --check
+      - name: Unit tests and release builds
+        run: |
+          cargo test --locked
+          cargo test --manifest-path settings/Cargo.toml --locked
+          cargo build --release --locked
+          cargo build --manifest-path settings/Cargo.toml --release --locked
+          ./target/release/zdesk --version
+      - name: Create draft (no duplicate, never auto-publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. No duplicate is created."
+            exit 0
+          fi
+          if git rev-parse "refs/tags/$TAG^{commit}" >/dev/null 2>&1; then
+            tagged_sha="$(git rev-parse "refs/tags/$TAG^{commit}")"
+            if [[ "$tagged_sha" != "$GITHUB_SHA" ]]; then
+              echo "Existing tag $TAG points to $tagged_sha, not this commit ($GITHUB_SHA). Refusing to retag."
+              exit 1
+            fi
+          fi
+          python3 - <<'PY'
+          import os, pathlib
+          version = os.environ['TAG'][1:]
+          lines = pathlib.Path('CHANGELOG.md').read_text().splitlines()
+          notes, inside = [], False
+          for line in lines:
+              if line.startswith('## '):
+                  if inside: break
+                  inside = line == f'## {version}'
+                  continue
+              if inside: notes.append(line)
+          body = '\n'.join(notes).strip()
+          if not body: raise SystemExit(f'No release notes for {version} in CHANGELOG.md')
+          pathlib.Path('/tmp/zdesk-release-notes.md').write_text(body + '\n')
+          PY
+          gh release create "$TAG" \
+            --draft \
+            --title "zDesk $TAG" \
+            --notes-file /tmp/zdesk-release-notes.md \
+            --target "$GITHUB_SHA"
+          echo "Draft created: $TAG (review and Publish release manually)."

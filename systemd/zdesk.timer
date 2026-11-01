@@ -1,12 +1,14 @@
 [Unit]
-Description=Start zDesk after the GNOME desktop has settled
+Description=Start zDesk once the GNOME session is ready
 PartOf=graphical-session.target
 After=graphical-session.target
 DefaultDependencies=no
 CollectMode=inactive-or-failed
 
 [Timer]
-OnActiveSec=30s
+# The service itself waits for GNOME's "session running" state, so the
+# timer only needs to hand off shortly after the graphical session starts.
+OnActiveSec=2s
 AccuracySec=1s
 Unit=zdesk.service
 

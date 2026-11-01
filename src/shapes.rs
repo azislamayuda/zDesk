@@ -1,22 +1,15 @@
-use tiny_skia::Pixmap;
+use crate::raster::{self, Canvas};
 
 // Pixel coverage uses global window coordinates, so drawing the same shape in
 // eight-row strips gives the same pixels as drawing it in one full framebuffer.
 fn blend(pixel: &mut [u8], rgba: [u8; 4], coverage: f32) {
     let alpha = (f32::from(rgba[3]) * coverage.clamp(0.0, 1.0)).round() as u32;
-    if alpha == 0 {
-        return;
-    }
-    let remaining = 255 - alpha;
-    for channel in 0..3 {
-        let source = (u32::from(rgba[channel]) * alpha + 127) / 255;
-        pixel[channel] = (source + (u32::from(pixel[channel]) * remaining + 127) / 255) as u8;
-    }
-    pixel[3] = (alpha + (u32::from(pixel[3]) * remaining + 127) / 255) as u8;
+    raster::blend(pixel, rgba, alpha);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn dot(
-    strip: &mut Pixmap,
+    strip: &mut Canvas,
     strip_y: i32,
     x: f32,
     y: f32,
@@ -53,7 +46,7 @@ pub fn dot(
 
 #[allow(clippy::too_many_arguments)]
 pub fn ring(
-    strip: &mut Pixmap,
+    strip: &mut Canvas,
     strip_y: i32,
     center_x: f32,
     center_y: f32,
@@ -126,7 +119,7 @@ mod tests {
 
     #[test]
     fn circles_and_arcs_match_across_strip_boundaries() {
-        let draw = |pixmap: &mut Pixmap, y: i32| {
+        let draw = |pixmap: &mut Canvas, y: i32| {
             ring(
                 pixmap,
                 y,
@@ -142,11 +135,11 @@ mod tests {
             dot(pixmap, y, 50.0, 7.5, 5.0, 1.0, [255, 240, 230, 255], true);
         };
 
-        let mut full = Pixmap::new(100, 64).unwrap();
+        let mut full = Canvas::new(100, 64);
         draw(&mut full, 0);
         let mut joined = Vec::new();
         for y in (0..64).step_by(8) {
-            let mut strip = Pixmap::new(100, 8).unwrap();
+            let mut strip = Canvas::new(100, 8);
             draw(&mut strip, y);
             joined.extend_from_slice(strip.data());
         }

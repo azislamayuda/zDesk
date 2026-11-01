@@ -1,10 +1,93 @@
-use crate::clock::LocalClock;
-use crate::config::{Ring, Rings, Settings};
+use crate::clock::{self, LocalClock};
+use crate::config::{Greeting, Ring, Rings, Settings, TimeFormat};
 use crate::lite_font::{LiteFont, PreparedText};
 use crate::metrics::Metrics;
+use crate::raster::Canvas;
 use crate::shapes;
 use crate::AppResult;
-use tiny_skia::{Color, Pixmap};
+use std::fmt::Write;
+
+/// Fixed clock font size, decided once at startup. The 24-hour clock keeps
+/// its configured size (as in v0.1.2). The 12-hour text is wider, so the
+/// widest possible time is measured and the size shrunk to fit the window;
+/// recomputing it every minute would cache a new set of large glyphs.
+pub fn clock_font_size(font: &LiteFont, settings: &Settings) -> AppResult<f32> {
+    let base = settings.clock.font_size;
+    let format = settings.clock.format;
+    // Validate every character the clock can show before any window exists.
+    let glyphs = match format {
+        TimeFormat::H24 => "0123456789:",
+        TimeFormat::H12 => "0123456789: AMP",
+    };
+    font.validate_characters(glyphs, "clock")?;
+    if format == TimeFormat::H24 {
+        return Ok(base);
+    }
+    let available = i32::from(settings.window.width).saturating_sub(24);
+    let mut widest = 0;
+    for hour in 0..24 {
+        for minute in 0..60 {
+            let display = clock::format_time(hour, minute, format);
+            let text = font.prepare_text(&display, base, 0, 0, settings.rgba)?;
+            let (left, _, right, _) = text.visual_bounds();
+            widest = widest.max(right - left);
+        }
+    }
+    if widest <= available || available <= 0 {
+        return Ok(base);
+    }
+    // Drop the full-size glyphs that were only needed for measuring.
+    font.clear_cache();
+    Ok((base * available as f32 / widest as f32).clamp(4.0, base))
+}
+
+pub fn prepare_clock(
+    font: &LiteFont,
+    size: f32,
+    settings: &Settings,
+    local: LocalClock,
+) -> AppResult<PreparedText> {
+    let display = clock::format_time(local.hour, local.minute, settings.clock.format);
+    font.prepare_text(
+        &display,
+        size,
+        settings.clock.center_x,
+        settings.clock.center_y,
+        settings.rgba,
+    )
+}
+
+/// The weekday dots and greeting depend only on the weekday and the greeting
+/// period, so the main scene is rebuilt a few times per day, not every minute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SceneKey {
+    weekday: usize,
+    greeting: Option<usize>,
+}
+
+pub fn scene_key(settings: &Settings, local: LocalClock) -> SceneKey {
+    SceneKey {
+        weekday: local.weekday,
+        greeting: settings
+            .greeting
+            .as_ref()
+            .map(|style| greeting_period(style, local.hour)),
+    }
+}
+
+/// 0 = morning, 1 = afternoon, 2 = evening, 3 = night.
+fn greeting_period(style: &Greeting, hour: i32) -> usize {
+    let hour = hour.clamp(0, 23) as u8;
+    if hour >= style.night_start || hour < style.morning_start {
+        3
+    } else if hour >= style.evening_start {
+        2
+    } else if hour >= style.afternoon_start {
+        1
+    } else {
+        0
+    }
+}
 
 pub struct Fonts {
     weekday: Option<LiteFont>,
@@ -100,15 +183,11 @@ impl Fonts {
             }
         }
         if let (Some(style), Some(font)) = (&settings.greeting, &self.greeting) {
-            let hour = local.hour as u8;
-            let prefix = if hour >= style.night_start || hour < style.morning_start {
-                &style.night_text
-            } else if hour >= style.evening_start {
-                &style.evening_text
-            } else if hour >= style.afternoon_start {
-                &style.afternoon_text
-            } else {
-                &style.morning_text
+            let prefix = match greeting_period(style, local.hour) {
+                0 => &style.morning_text,
+                1 => &style.afternoon_text,
+                2 => &style.evening_text,
+                _ => &style.night_text,
             };
             let mut parts = Vec::with_capacity(3);
             let mut pen_x = 0.0_f32;
@@ -143,18 +222,19 @@ impl Fonts {
         Ok(scene)
     }
 
-    /// Refresh numeric values while retaining the prepared labels and unchanged
-    /// display text. Arc fractions still update on every sensor sample.
+    /// Refresh numeric values while retaining the prepared labels. Returns
+    /// false when neither the text nor any visible arc length changed, so the
+    /// caller can skip repainting and uploading the ring windows.
     pub fn update_rings(
         &self,
         settings: &Settings,
         scene: &mut RingScene,
         metrics: &Metrics,
-    ) -> AppResult<()> {
-        if let (Some(style), Some(font)) = (&settings.rings, &self.rings) {
-            scene.update(style, font, metrics)?;
+    ) -> AppResult<bool> {
+        match (&settings.rings, &self.rings) {
+            (Some(style), Some(font)) => scene.update(style, font, metrics),
+            _ => Ok(false),
         }
-        Ok(())
     }
 
     pub fn prepare_rings(
@@ -195,7 +275,7 @@ pub struct MainScene {
 }
 
 impl MainScene {
-    pub fn draw_strip(&self, strip: &mut Pixmap, strip_y: u32) {
+    pub fn draw_strip(&self, strip: &mut Canvas, strip_y: u32) {
         for dot in &self.dots {
             shapes::dot(
                 strip,
@@ -222,11 +302,14 @@ struct RingVisual {
     label: PreparedText,
     value: PreparedText,
     display: String,
+    // Reused for the next reading, so sampling does not allocate.
+    scratch: String,
 }
 
 impl RingVisual {
     fn new(ring: &Ring, style: &Rings, font: &LiteFont, value: Option<f32>) -> AppResult<Self> {
-        let display = ring_display(value, &ring.unit);
+        let mut display = String::with_capacity(8);
+        write_display(&mut display, value, &ring.unit);
         Ok(Self {
             x: ring.center_x as f32,
             y: ring.center_y as f32,
@@ -247,6 +330,7 @@ impl RingVisual {
                 style.value_rgba,
             )?,
             display,
+            scratch: String::with_capacity(8),
         })
     }
 
@@ -256,33 +340,48 @@ impl RingVisual {
         style: &Rings,
         font: &LiteFont,
         reading: Option<f32>,
-    ) -> AppResult<()> {
-        self.fraction = ring_fraction(reading, ring.max_value);
-        let display = ring_display(reading, &ring.unit);
-        if display != self.display {
-            let text = font.prepare_text(
-                &display,
+    ) -> AppResult<bool> {
+        let fraction = ring_fraction(reading, ring.max_value);
+        let mut changed = fraction != self.fraction;
+        self.fraction = fraction;
+        write_display(&mut self.scratch, reading, &ring.unit);
+        if self.scratch != self.display {
+            self.value = font.prepare_text(
+                &self.scratch,
                 style.value_font_size,
                 ring.center_x,
                 ring.center_y + style.value_offset_y,
                 style.value_rgba,
             )?;
-            self.value = text;
-            self.display = display;
+            std::mem::swap(&mut self.display, &mut self.scratch);
+            changed = true;
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
+fn write_display(out: &mut String, value: Option<f32>, unit: &str) {
+    out.clear();
+    let _ = match value {
+        Some(value) => write!(out, "{value:.0}{unit}"),
+        None => write!(out, "--{unit}"),
+    };
+}
+
+#[cfg(test)]
 fn ring_display(value: Option<f32>, unit: &str) -> String {
-    match value {
-        Some(value) => format!("{value:.0}{unit}"),
-        None => format!("--{unit}"),
-    }
+    let mut out = String::new();
+    write_display(&mut out, value, unit);
+    out
 }
 
+/// Arc length as a fraction, rounded to 1/1000 of a turn (a quarter of a
+/// pixel on the default ring). Smaller sensor jitter is not visible, so it no
+/// longer forces a repaint and upload.
 fn ring_fraction(value: Option<f32>, max_value: f32) -> f32 {
-    value.map_or(0.0, |value| (value / max_value).clamp(0.0, 1.0))
+    value.map_or(0.0, |value| {
+        ((value / max_value).clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+    })
 }
 
 pub struct RingScene {
@@ -294,19 +393,19 @@ pub struct RingScene {
 }
 
 impl RingScene {
-    fn update(&mut self, style: &Rings, font: &LiteFont, metrics: &Metrics) -> AppResult<()> {
+    fn update(&mut self, style: &Rings, font: &LiteFont, metrics: &Metrics) -> AppResult<bool> {
+        let mut changed = false;
         for (visual, (ring, reading)) in self.visuals.iter_mut().zip([
             (&style.cpu, Some(metrics.cpu_percent)),
             (&style.temperature, metrics.temp_celsius),
             (&style.ram, Some(metrics.ram_percent)),
         ]) {
-            visual.update(ring, style, font, reading)?;
+            changed |= visual.update(ring, style, font, reading)?;
         }
-        Ok(())
+        Ok(changed)
     }
 
-    pub fn draw_strip(&self, strip: &mut Pixmap, strip_y: u32) {
-        strip.fill(Color::TRANSPARENT);
+    pub fn draw_strip(&self, strip: &mut Canvas, strip_y: u32) {
         for ring in &self.visuals {
             shapes::ring(
                 strip,
@@ -344,6 +443,11 @@ mod tests {
     fn ring_arc_fraction_remains_independent_of_text_rounding() {
         assert!((ring_fraction(Some(49.2), 100.0) - 0.492).abs() < 0.00001);
         assert!((ring_fraction(Some(49.4), 100.0) - 0.494).abs() < 0.00001);
+        // Sub-pixel jitter rounds to the same arc and does not force a repaint.
+        assert_eq!(
+            ring_fraction(Some(49.20001), 100.0),
+            ring_fraction(Some(49.2), 100.0)
+        );
         assert_eq!(ring_fraction(None, 100.0), 0.0);
         assert_eq!(ring_fraction(Some(140.0), 100.0), 1.0);
     }

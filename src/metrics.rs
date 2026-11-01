@@ -1,11 +1,14 @@
 use crate::AppResult;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const PROC_STAT: &str = "/proc/stat";
 const PROC_MEMINFO: &str = "/proc/meminfo";
 const THERMAL_DIR: &str = "/sys/class/thermal";
+// Without a working sensor, scan the thermal zones at most this often.
+const SENSOR_RETRY: Duration = Duration::from_secs(30);
 
 pub struct Metrics {
     pub cpu_percent: f32,
@@ -19,40 +22,51 @@ struct CpuTicks {
     idle: u64,
 }
 
+/// Kernel files are opened once and re-read from offset 0 for every sample;
+/// procfs and sysfs regenerate their content on each such read. The fixed
+/// buffer holds the aggregate CPU line and the first meminfo lines, so a
+/// sample needs no open/close calls and no heap allocation.
 pub struct Sampler {
     previous_cpu: CpuTicks,
-    temp_path: Option<PathBuf>,
+    stat: File,
+    meminfo: File,
+    temp: Option<File>,
+    next_sensor_scan: Instant,
     preferred_types: Vec<String>,
-    cpu_line: String,
-    meminfo_text: String,
+    buffer: [u8; 1024],
 }
 
 impl Sampler {
     pub fn new_with_preference(preferred: &[String]) -> AppResult<Self> {
-        let mut cpu_line = String::with_capacity(192);
-        let previous_cpu = read_cpu_stat(&mut cpu_line)?;
-        Ok(Self {
-            previous_cpu,
-            temp_path: discover_temp_path(preferred),
+        let mut sampler = Self {
+            previous_cpu: CpuTicks { total: 0, idle: 0 },
+            stat: File::open(PROC_STAT)?,
+            meminfo: File::open(PROC_MEMINFO)?,
+            temp: None,
+            next_sensor_scan: Instant::now(),
             preferred_types: preferred.to_vec(),
-            cpu_line,
-            meminfo_text: String::with_capacity(2048),
-        })
+            buffer: [0; 1024],
+        };
+        sampler.previous_cpu = sampler.read_cpu()?;
+        sampler.rescan_sensor();
+        Ok(sampler)
     }
 
     pub fn sample(&mut self) -> AppResult<Metrics> {
-        let current_cpu = read_cpu_stat(&mut self.cpu_line)?;
-        self.meminfo_text.clear();
-        File::open(PROC_MEMINFO)?.read_to_string(&mut self.meminfo_text)?;
-        let ram_percent = parse_meminfo(&self.meminfo_text)?;
+        let current_cpu = self.read_cpu()?;
         let cpu_percent = cpu_percent(self.previous_cpu, current_cpu);
         self.previous_cpu = current_cpu;
+        let length = read_start(&self.meminfo, &mut self.buffer)?;
+        let ram_percent = parse_meminfo(text(&self.buffer[..length])?)?;
 
-        let mut temp_celsius = self.temp_path.as_deref().and_then(read_temperature);
-        if temp_celsius.is_none() {
-            // Sensors can disappear after suspend or a driver reload.
-            self.temp_path = discover_temp_path(&self.preferred_types);
-            temp_celsius = self.temp_path.as_deref().and_then(read_temperature);
+        let had_sensor = self.temp.is_some();
+        let mut temp_celsius = self.read_temp();
+        // Sensors can disappear after suspend or a driver reload: look again
+        // at once when a working sensor fails, but only every 30 seconds on
+        // machines where no usable sensor exists.
+        if temp_celsius.is_none() && (had_sensor || Instant::now() >= self.next_sensor_scan) {
+            self.rescan_sensor();
+            temp_celsius = self.read_temp();
         }
 
         Ok(Metrics {
@@ -61,14 +75,58 @@ impl Sampler {
             temp_celsius,
         })
     }
+
+    /// Only the aggregate first line of /proc/stat is used.
+    fn read_cpu(&mut self) -> AppResult<CpuTicks> {
+        let length = read_start(&self.stat, &mut self.buffer)?;
+        parse_cpu_stat(text(&self.buffer[..length])?)
+    }
+
+    fn read_temp(&mut self) -> Option<f32> {
+        let file = self.temp.as_ref()?;
+        let mut digits = [0_u8; 32];
+        let value = read_start(file, &mut digits)
+            .ok()
+            .and_then(|length| std::str::from_utf8(&digits[..length]).ok())
+            .and_then(parse_temperature);
+        if value.is_none() {
+            self.temp = None;
+        }
+        value
+    }
+
+    fn rescan_sensor(&mut self) {
+        self.next_sensor_scan = Instant::now() + SENSOR_RETRY;
+        self.temp =
+            discover_temp_path(&self.preferred_types).and_then(|path| File::open(path).ok());
+    }
 }
 
-/// Read only the aggregate CPU line rather than the entire per-core /proc/stat.
-/// Reuse the line allocation between samples.
-fn read_cpu_stat(line: &mut String) -> AppResult<CpuTicks> {
-    line.clear();
-    BufReader::with_capacity(256, File::open(PROC_STAT)?).read_line(line)?;
-    parse_cpu_stat(line)
+fn read_start(file: &File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut length = 0;
+    while length < buffer.len() {
+        let wanted = buffer.len() - length;
+        match file.read_at(&mut buffer[length..], length as u64)? {
+            0 => break,
+            read => {
+                length += read;
+                // A short read ending a line is the whole (small) file.
+                if read < wanted && buffer[length - 1] == b'\n' {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(length)
+}
+
+/// The buffer may end inside a later line; only complete lines are parsed.
+fn text(bytes: &[u8]) -> AppResult<&str> {
+    let end = match bytes.iter().rposition(|&byte| byte == b'\n') {
+        Some(newline) => newline + 1,
+        None => bytes.len(),
+    };
+    Ok(std::str::from_utf8(&bytes[..end])?)
 }
 
 fn parse_cpu_stat(source: &str) -> AppResult<CpuTicks> {

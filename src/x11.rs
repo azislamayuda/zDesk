@@ -1,38 +1,295 @@
-use crate::clock;
+//! Transparent, click-through XWayland windows and the event loop.
+
+use crate::clock::{self, LocalClock};
 use crate::config::{Anchor, Settings, Window as WindowConfig};
 use crate::lite_font::{LiteFont, PreparedText};
-use crate::metrics;
-use crate::monitor::{self, Rect};
-use crate::widgets;
+use crate::metrics::Sampler;
+use crate::monitor::{Layout, MonitorSource, Rect};
+use crate::raster::Canvas;
+use crate::widgets::{self, MainScene, RingScene, SceneKey};
 use crate::AppResult;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, Pixmap};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask};
 use x11rb::protocol::render::{ConnectionExt as RenderConnectionExt, PictType};
 use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
-use x11rb::protocol::xproto::ConnectionExt as XConnectionExt;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, CreateGCAux, CreateWindowAux,
-    EventMask, ImageFormat, ImageOrder, PropMode, Screen, VisualClass, WindowClass,
+    AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as XConnectionExt,
+    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, PropMode, VisualClass,
+    WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as WrapperConnectionExt;
 
+/// Rows painted and sent per PutImage. One strip is shared by every window.
 const STRIP_ROWS: usize = 32;
+/// RandR sends bursts of events during a hotplug; act once it is quiet.
+const MONITOR_SETTLE: Duration = Duration::from_millis(500);
+/// Retries while RandR briefly reports no monitor during a change.
+const FALLBACK_RETRIES: u32 = 4;
+/// Consecutive monitor-update failures tolerated before giving up.
+const MONITOR_FAILURES: u32 = 10;
+/// The login guard marker is cleared after this much stable runtime.
+const STABLE_AFTER: Duration = Duration::from_secs(60);
+/// How long to wait for GNOME's window manager to manage XWayland.
+const WM_WAIT: Duration = Duration::from_secs(20);
+/// Upper bound for sleeping, so the clock recovers quickly after suspend or
+/// a system time change (poll() uses a clock that stops during suspend).
+const MAX_SLEEP_MS: i32 = 10_000;
+
+struct Atoms {
+    window_type: u32,
+    desktop_type: u32,
+    wm_desktop: u32,
+    user_time: u32,
+    supporting_wm_check: u32,
+}
+
+/// The X11 connection and the resources shared by every zDesk window.
+struct Display {
+    conn: RustConnection,
+    root: u32,
+    visual: u32,
+    colormap: u32,
+    gc: u32,
+    max_request_bytes: usize,
+    atoms: Atoms,
+    monitors: MonitorSource,
+}
+
+impl Display {
+    fn connect() -> AppResult<Self> {
+        let (conn, screen_number) = x11rb::connect(None)
+            .map_err(|error| format!("cannot connect to XWayland via DISPLAY: {error}"))?;
+        let setup = conn.setup();
+        let screen = &setup.roots[screen_number];
+        let root = screen.root;
+        let format = setup
+            .pixmap_formats
+            .iter()
+            .find(|format| format.depth == 32);
+        if setup.image_byte_order != ImageOrder::LSB_FIRST
+            || !format
+                .is_some_and(|format| format.bits_per_pixel == 32 && format.scanline_pad == 32)
+        {
+            return Err("zDesk requires the little-endian 32-bit XWayland image format".into());
+        }
+        let shape = conn.shape_query_version()?.reply()?;
+        if (shape.major_version, shape.minor_version) < (1, 1) {
+            return Err("XWayland SHAPE input regions are unavailable".into());
+        }
+        let visual = find_argb_visual(&conn, screen_number)?;
+        let atoms = intern_atoms(&conn)?;
+
+        let colormap = conn.generate_id()?;
+        conn.create_colormap(ColormapAlloc::NONE, colormap, root, visual)?
+            .check()?;
+        // A GC works with any drawable of the same depth and root, so one
+        // GC created on a temporary 32-bit pixmap serves every window.
+        let pixmap = conn.generate_id()?;
+        conn.create_pixmap(32, pixmap, root, 1, 1)?.check()?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, pixmap, &CreateGCAux::new())?.check()?;
+        conn.free_pixmap(pixmap)?;
+
+        let monitors = MonitorSource::new(&conn, screen_number)?;
+        if monitors.randr() {
+            // Subscribe before the first query so a hotplug during startup is not lost.
+            conn.randr_select_input(
+                root,
+                NotifyMask::SCREEN_CHANGE
+                    | NotifyMask::CRTC_CHANGE
+                    | NotifyMask::OUTPUT_CHANGE
+                    | NotifyMask::RESOURCE_CHANGE,
+            )?
+            .check()?;
+        }
+        // Core requests are limited to maximum_request_length four-byte units.
+        let max_request_bytes = usize::from(setup.maximum_request_length) * 4;
+        Ok(Self {
+            conn,
+            root,
+            visual,
+            colormap,
+            gc,
+            max_request_bytes,
+            atoms,
+            monitors,
+        })
+    }
+
+    /// GNOME's window manager announces itself with _NET_SUPPORTING_WM_CHECK.
+    /// Desktop windows are mapped only after that, so they never race the
+    /// compositor while it is still adopting XWayland at login.
+    fn wait_for_window_manager(&self) -> AppResult<()> {
+        let deadline = Instant::now() + WM_WAIT;
+        loop {
+            let reply = self
+                .conn
+                .get_property(
+                    false,
+                    self.root,
+                    self.atoms.supporting_wm_check,
+                    AtomEnum::WINDOW,
+                    0,
+                    1,
+                )?
+                .reply()?;
+            if reply
+                .value32()
+                .and_then(|mut values| values.next())
+                .unwrap_or(0)
+                != 0
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "zdesk: no window manager announced on XWayland after {}s; continuing",
+                    WM_WAIT.as_secs()
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn rows_per_request(&self, width: u16, height: u16) -> AppResult<usize> {
+        let stride = usize::from(width) * 4;
+        // Leave ample room for the PutImage header.
+        let rows = (self.max_request_bytes.saturating_sub(64) / stride.max(1))
+            .min(STRIP_ROWS)
+            .min(usize::from(height));
+        if rows == 0 {
+            return Err("window is too wide or too small for XWayland PutImage".into());
+        }
+        Ok(rows)
+    }
+}
+
+fn intern_atoms(conn: &RustConnection) -> AppResult<Atoms> {
+    // Send every request first, then collect the replies: one round trip.
+    let cookies = [
+        conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE")?,
+        conn.intern_atom(false, b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
+        conn.intern_atom(false, b"_NET_WM_DESKTOP")?,
+        conn.intern_atom(false, b"_NET_WM_USER_TIME")?,
+        conn.intern_atom(false, b"_NET_SUPPORTING_WM_CHECK")?,
+    ];
+    let mut atoms = [0; 5];
+    for (slot, cookie) in atoms.iter_mut().zip(cookies) {
+        *slot = cookie.reply()?.atom;
+    }
+    Ok(Atoms {
+        window_type: atoms[0],
+        desktop_type: atoms[1],
+        wm_desktop: atoms[2],
+        user_time: atoms[3],
+        supporting_wm_check: atoms[4],
+    })
+}
 
 struct DesktopWindow {
-    window: u32,
-    gc: u32,
+    id: u32,
     width: u16,
     height: u16,
-    strip: Pixmap,
-    wire: Vec<u8>,
     dirty: bool,
 }
 
+impl DesktopWindow {
+    fn create(
+        display: &Display,
+        monitor: Rect,
+        config: &WindowConfig,
+        title: &[u8],
+    ) -> AppResult<Self> {
+        let conn = &display.conn;
+        let (x, y) = position(config, monitor);
+        let id = conn.generate_id()?;
+        conn.create_window(
+            32,
+            id,
+            display.root,
+            x,
+            y,
+            config.width,
+            config.height,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            display.visual,
+            &CreateWindowAux::new()
+                .background_pixel(0)
+                .border_pixel(0)
+                .colormap(display.colormap)
+                .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
+        )?
+        .check()?;
+
+        // Desktop hints must be set before the window is mapped. Failures
+        // arrive as X11 error events and are logged by the event loop.
+        let atoms = &display.atoms;
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            atoms.window_type,
+            AtomEnum::ATOM,
+            &[atoms.desktop_type],
+        )?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            atoms.wm_desktop,
+            AtomEnum::CARDINAL,
+            &[u32::MAX],
+        )?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            id,
+            atoms.user_time,
+            AtomEnum::CARDINAL,
+            &[0],
+        )?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"zdesk\0zDesk\0",
+        )?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            title,
+        )?;
+        // An empty input region lets clicks pass through to the desktop.
+        conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[])?
+            .check()?;
+        Ok(Self {
+            id,
+            width: config.width,
+            height: config.height,
+            dirty: true,
+        })
+    }
+
+    fn move_to(&self, display: &Display, config: &WindowConfig, monitor: Rect) -> AppResult<()> {
+        let (x, y) = position(config, monitor);
+        display
+            .conn
+            .configure_window(
+                self.id,
+                &ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)),
+            )?
+            .check()?;
+        Ok(())
+    }
+}
+
+/// The main widget window and the optional ring window on one monitor.
 struct MonitorWindows {
     monitor: Rect,
     main: DesktopWindow,
@@ -40,41 +297,21 @@ struct MonitorWindows {
 }
 
 impl MonitorWindows {
-    fn create(
-        conn: &RustConnection,
-        screen: &Screen,
-        visual: u32,
-        colormap: u32,
-        monitor: Rect,
-        settings: &Settings,
-    ) -> AppResult<Self> {
-        let main = DesktopWindow::create(
-            conn,
-            screen,
-            visual,
-            colormap,
-            monitor,
-            &settings.window,
-            b"zDesk",
-        )?;
-        let rings = settings
-            .rings_window
-            .as_ref()
-            .map(|config| {
-                DesktopWindow::create(
-                    conn,
-                    screen,
-                    visual,
-                    colormap,
-                    monitor,
-                    config,
-                    b"zDesk Rings",
-                )
-            })
-            .transpose()?;
-        conn.map_window(main.window)?.check()?;
+    fn create(display: &Display, monitor: Rect, settings: &Settings) -> AppResult<Self> {
+        let main = DesktopWindow::create(display, monitor, &settings.window, b"zDesk")?;
+        let rings = match &settings.rings_window {
+            Some(config) => match DesktopWindow::create(display, monitor, config, b"zDesk Rings") {
+                Ok(window) => Some(window),
+                Err(error) => {
+                    destroy_window(display, main.id);
+                    return Err(error);
+                }
+            },
+            None => None,
+        };
+        display.conn.map_window(main.id)?;
         if let Some(window) = &rings {
-            conn.map_window(window.window)?.check()?;
+            display.conn.map_window(window.id)?;
         }
         Ok(Self {
             monitor,
@@ -83,436 +320,357 @@ impl MonitorWindows {
         })
     }
 
-    fn reposition(
-        &mut self,
-        conn: &RustConnection,
-        settings: &Settings,
-        monitor: Rect,
-    ) -> AppResult<()> {
-        self.main.reposition(conn, &settings.window, monitor)?;
-        if let (Some(window), Some(config)) = (&self.rings, &settings.rings_window) {
-            window.reposition(conn, config, monitor)?;
-        }
-        self.monitor = monitor;
-        Ok(())
+    fn windows_mut(&mut self) -> impl Iterator<Item = &mut DesktopWindow> {
+        std::iter::once(&mut self.main).chain(self.rings.as_mut())
     }
 
-    fn contains(&self, window: u32) -> bool {
-        self.main.window == window
-            || self
-                .rings
-                .as_ref()
-                .is_some_and(|rings| rings.window == window)
+    fn contains(&self, id: u32) -> bool {
+        self.main.id == id || self.rings.as_ref().is_some_and(|rings| rings.id == id)
     }
 
-    fn destroy(self, conn: &RustConnection, except: Option<u32>) {
-        // DestroyNotify for windows deliberately retired on a monitor change
-        // arrives later. By then the pair is gone from our live list.
-        for window in [Some(self.main.window), self.rings.map(|rings| rings.window)]
-            .into_iter()
-            .flatten()
-        {
-            if Some(window) != except {
-                if let Ok(cookie) = conn.destroy_window(window) {
-                    let _ = cookie.check();
-                }
-            }
+    fn destroy(self, display: &Display) {
+        // The DestroyNotify for a retired pair arrives later, when the pair
+        // is no longer in the live list, so it is not mistaken for a crash.
+        destroy_window(display, self.main.id);
+        if let Some(rings) = self.rings {
+            destroy_window(display, rings.id);
         }
     }
 }
 
-fn reconcile_monitors(
-    conn: &RustConnection,
-    screen: &Screen,
-    visual: u32,
-    colormap: u32,
-    settings: &Settings,
-    windows: &mut Vec<MonitorWindows>,
-    monitors: &[Rect],
-) -> AppResult<()> {
-    while windows.len() > monitors.len() {
-        windows.pop().expect("length checked").destroy(conn, None);
+fn destroy_window(display: &Display, id: u32) {
+    if let Ok(cookie) = display.conn.destroy_window(id) {
+        cookie.ignore_error();
     }
-    for (index, &monitor) in monitors.iter().enumerate() {
-        if let Some(pair) = windows.get_mut(index) {
-            if pair.monitor != monitor {
-                pair.reposition(conn, settings, monitor)?;
-            }
-        } else {
-            windows.push(MonitorWindows::create(
-                conn, screen, visual, colormap, monitor, settings,
-            )?);
-        }
-    }
-    conn.flush()?;
-    Ok(())
 }
 
-impl DesktopWindow {
-    fn create(
-        conn: &RustConnection,
-        screen: &Screen,
-        visual: u32,
-        colormap: u32,
-        monitor: Rect,
-        config: &WindowConfig,
-        title: &[u8],
-    ) -> AppResult<Self> {
-        let (x, y) = position(config, monitor)?;
-        let window = conn.generate_id()?;
-        conn.create_window(
-            32,
-            window,
-            screen.root,
-            x,
-            y,
-            config.width,
-            config.height,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            visual,
-            &CreateWindowAux::new()
-                .background_pixel(0)
-                .border_pixel(0)
-                .colormap(colormap)
-                .event_mask(EventMask::EXPOSURE | EventMask::STRUCTURE_NOTIFY),
-        )?
-        .check()?;
-
-        // Set desktop hints before GNOME manages either window.
-        let window_type = atom(conn, b"_NET_WM_WINDOW_TYPE")?;
-        let desktop_type = atom(conn, b"_NET_WM_WINDOW_TYPE_DESKTOP")?;
-        conn.change_property32(
-            PropMode::REPLACE,
-            window,
-            window_type,
-            AtomEnum::ATOM,
-            &[desktop_type],
-        )?
-        .check()?;
-        conn.change_property32(
-            PropMode::REPLACE,
-            window,
-            atom(conn, b"_NET_WM_DESKTOP")?,
-            AtomEnum::CARDINAL,
-            &[u32::MAX],
-        )?
-        .check()?;
-        conn.change_property32(
-            PropMode::REPLACE,
-            window,
-            atom(conn, b"_NET_WM_USER_TIME")?,
-            AtomEnum::CARDINAL,
-            &[0],
-        )?
-        .check()?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            window,
-            AtomEnum::WM_CLASS,
-            AtomEnum::STRING,
-            b"zdesk\0zDesk\0",
-        )?
-        .check()?;
-        conn.change_property8(
-            PropMode::REPLACE,
-            window,
-            AtomEnum::WM_NAME,
-            AtomEnum::STRING,
-            title,
-        )?
-        .check()?;
-
-        // An empty input region lets clicks pass through both windows.
-        conn.shape_rectangles(
-            SO::SET,
-            SK::INPUT,
-            ClipOrdering::UNSORTED,
-            window,
-            0,
-            0,
-            &[],
-        )?
-        .check()?;
-
-        let gc = conn.generate_id()?;
-        conn.create_gc(gc, window, &CreateGCAux::new())?.check()?;
-        let strip = new_strip(conn, config.width, config.height)?;
-        let wire = Vec::with_capacity(strip.data().len());
-        Ok(Self {
-            window,
-            gc,
-            width: config.width,
-            height: config.height,
-            strip,
-            wire,
-            dirty: true,
-        })
-    }
-
-    fn resize(&mut self, conn: &RustConnection, width: u16, height: u16) -> AppResult<()> {
-        if width != self.width || height != self.height {
-            let strip = new_strip(conn, width, height)?;
-            self.width = width;
-            self.height = height;
-            self.wire = Vec::with_capacity(strip.data().len());
-            self.strip = strip;
-            self.dirty = true;
-        }
-        Ok(())
-    }
-
-    fn reposition(
-        &self,
-        conn: &RustConnection,
-        config: &WindowConfig,
-        monitor: Rect,
-    ) -> AppResult<()> {
-        let (x, y) = position(config, monitor)?;
-        conn.configure_window(
-            self.window,
-            &ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y)),
-        )?
-        .check()?;
-        Ok(())
-    }
-
-    fn upload<F>(&mut self, conn: &RustConnection, paint: F) -> AppResult<()>
-    where
-        F: FnMut(&mut Pixmap, u32),
-    {
-        if self.dirty {
-            upload(
-                conn,
-                self.window,
-                self.gc,
-                &mut self.strip,
-                self.height,
-                &mut self.wire,
-                paint,
-            )?;
-            self.dirty = false;
-        }
-        Ok(())
-    }
+/// Everything drawn on screen and the timers that refresh it.
+struct App<'a> {
+    display: Display,
+    settings: &'a Settings,
+    clock_font: &'a LiteFont,
+    clock_size: f32,
+    fonts: &'a widgets::Fonts,
+    windows: Vec<MonitorWindows>,
+    strip: Canvas,
+    clock: LocalClock,
+    clock_text: PreparedText,
+    scene_key: SceneKey,
+    main_scene: MainScene,
+    sampler: Option<Sampler>,
+    ring_scene: Option<RingScene>,
+    ring_interval: Option<Duration>,
+    next_ring: Option<Instant>,
+    monitor_due: Option<Instant>,
+    monitor_failures: u32,
+    fallback_retries: u32,
+    settle_at: Option<Instant>,
+    settle_error_reported: bool,
+    x_errors: u32,
 }
 
 pub fn run(
     settings: &Settings,
     clock_font: &LiteFont,
-    widget_fonts: &widgets::Fonts,
+    clock_size: f32,
+    fonts: &widgets::Fonts,
 ) -> AppResult<()> {
-    let (conn, screen_number) = x11rb::connect(None)
-        .map_err(|error| format!("cannot connect to XWayland via DISPLAY: {error}"))?;
-    let setup = conn.setup();
-    let screen = &setup.roots[screen_number];
-    let format = setup
-        .pixmap_formats
-        .iter()
-        .find(|format| format.depth == 32);
-    if setup.image_byte_order != ImageOrder::LSB_FIRST
-        || !format.is_some_and(|format| format.bits_per_pixel == 32 && format.scanline_pad == 32)
-    {
-        return Err("this MVP requires Ubuntu's little-endian 32-bit XWayland image format".into());
-    }
-    let visual = find_argb_visual(&conn, screen_number)?;
-    if conn
-        .query_extension(b"RANDR")
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-        .is_some_and(|reply| reply.present)
-    {
-        // Startup centering works even if this older server cannot subscribe
-        // to monitor changes while the application is running.
-        if let Ok(cookie) = conn.randr_select_input(
-            screen.root,
-            NotifyMask::SCREEN_CHANGE
-                | NotifyMask::CRTC_CHANGE
-                | NotifyMask::OUTPUT_CHANGE
-                | NotifyMask::RESOURCE_CHANGE,
-        ) {
-            let _ = cookie.check();
-        }
-    }
-    let shape_version = conn.shape_query_version()?.reply()?;
-    if shape_version.major_version < 1
-        || (shape_version.major_version == 1 && shape_version.minor_version < 1)
-    {
-        return Err("XWayland SHAPE input regions are unavailable".into());
-    }
+    let display = Display::connect()?;
+    display.wait_for_window_manager()?;
 
-    // Subscribe before the first read so a hotplug during startup is not lost.
-    let monitors = monitor::query_all(&conn, screen_number)?;
-
-    let colormap = conn.generate_id()?;
-    conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)?
-        .check()?;
-    let mut windows = Vec::with_capacity(monitors.len());
-    reconcile_monitors(
-        &conn,
-        screen,
-        visual,
-        colormap,
-        settings,
-        &mut windows,
-        &monitors,
-    )?;
-
-    let mut last_clock = clock::local_clock()?;
-    let mut clock_text = prepare_clock(clock_font, settings, last_clock.hour, last_clock.minute)?;
-    let mut main_scene = widget_fonts.prepare_main(settings, last_clock)?;
-
+    let clock = clock::local_clock()?;
     let mut sampler = settings
         .rings
         .as_ref()
-        .map(|style| metrics::Sampler::new_with_preference(&style.temperature_zone_types))
+        .map(|style| Sampler::new_with_preference(&style.temperature_zone_types))
         .transpose()?;
-    let mut ring_scene = if let Some(sampler) = sampler.as_mut() {
-        widget_fonts.prepare_rings(settings, &sampler.sample()?)?
-    } else {
-        None
+    let ring_scene = match sampler.as_mut() {
+        Some(sampler) => fonts.prepare_rings(settings, &sampler.sample()?)?,
+        None => None,
     };
-    let ring_refresh = settings
+    let ring_interval = settings
         .rings
         .as_ref()
         .map(|style| Duration::from_millis(style.refresh_ms));
-    let mut next_ring_refresh = ring_refresh.map(|interval| Instant::now() + interval);
-    let mut settle_at = Some(Instant::now() + Duration::from_secs(60));
-    let mut settle_error_reported = false;
+    let mut app = App {
+        clock_text: widgets::prepare_clock(clock_font, clock_size, settings, clock)?,
+        scene_key: widgets::scene_key(settings, clock),
+        main_scene: fonts.prepare_main(settings, clock)?,
+        display,
+        settings,
+        clock_font,
+        clock_size,
+        fonts,
+        windows: Vec::new(),
+        strip: Canvas::new(0, 0),
+        clock,
+        sampler,
+        ring_scene,
+        ring_interval,
+        next_ring: ring_interval.map(|interval| Instant::now() + interval),
+        monitor_due: None,
+        monitor_failures: 0,
+        fallback_retries: FALLBACK_RETRIES,
+        settle_at: Some(Instant::now() + STABLE_AFTER),
+        settle_error_reported: false,
+        x_errors: 0,
+    };
+    let layout = app.display.monitors.query(&app.display.conn)?;
+    app.reconcile(layout)?;
+    app.event_loop()
+}
 
-    loop {
-        let mut monitor_changed = false;
-        while let Some(event) = conn.poll_for_event()? {
-            match event {
-                Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
-                    monitor_changed = true;
+impl App<'_> {
+    fn event_loop(&mut self) -> AppResult<()> {
+        loop {
+            while let Some(event) = self.display.conn.poll_for_event()? {
+                self.handle_event(event)?;
+            }
+            let now = Instant::now();
+            if self.monitor_due.is_some_and(|due| now >= due) {
+                self.refresh_monitors()?;
+            }
+            self.tick_clock()?;
+            self.tick_sensors(now)?;
+            self.tick_guard(now);
+            self.paint()?;
+            self.display.conn.flush()?;
+            // Replies read while drawing can leave events queued inside
+            // x11rb, where poll() on the socket cannot see them.
+            if let Some(event) = self.display.conn.poll_for_event()? {
+                self.handle_event(event)?;
+                continue;
+            }
+            self.sleep()?;
+        }
+    }
+
+    fn handle_event(&mut self, event: Event) -> AppResult<()> {
+        match event {
+            Event::RandrNotify(_) | Event::RandrScreenChangeNotify(_) => {
+                self.monitor_due = Some(Instant::now() + MONITOR_SETTLE);
+            }
+            Event::Expose(expose) => {
+                if let Some(window) = self.window_mut(expose.window) {
+                    window.dirty = true;
                 }
-                Event::Expose(expose) if expose.count == 0 => {
-                    for pair in &mut windows {
-                        if expose.window == pair.main.window {
-                            pair.main.dirty = true;
-                        } else if let Some(window) = pair.rings.as_mut() {
-                            if expose.window == window.window {
-                                window.dirty = true;
-                            }
-                        }
+            }
+            Event::ConfigureNotify(configure) => {
+                if let Some(window) = self.window_mut(configure.window) {
+                    if (window.width, window.height) != (configure.width, configure.height) {
+                        window.width = configure.width;
+                        window.height = configure.height;
+                        window.dirty = true;
                     }
                 }
-                Event::ConfigureNotify(configure) => {
-                    for pair in &mut windows {
-                        if configure.window == pair.main.window {
-                            pair.main.resize(&conn, configure.width, configure.height)?;
-                        } else if let Some(window) = pair.rings.as_mut() {
-                            if configure.window == window.window {
-                                window.resize(&conn, configure.width, configure.height)?;
-                            }
-                        }
-                    }
+            }
+            Event::DestroyNotify(destroy) => {
+                // If the compositor unexpectedly removes a live desktop window,
+                // stop instead of repeatedly recreating XWayland windows.
+                if self
+                    .windows
+                    .iter()
+                    .any(|pair| pair.contains(destroy.window))
+                {
+                    return Err("XWayland unexpectedly destroyed a zDesk window; \
+                                stopping to avoid a recreation loop"
+                        .into());
                 }
-                Event::DestroyNotify(destroy) => {
-                    // If the compositor unexpectedly removes a live desktop window,
-                    // exit instead of repeatedly recreating XWayland windows.
-                    // Pairs retired during monitor changes are no longer in this list.
-                    if windows.iter().any(|pair| pair.contains(destroy.window)) {
-                        return Err(
-                            "XWayland unexpectedly destroyed a zDesk window; stopping to avoid a recreation loop"
-                                .into(),
-                        );
-                    }
+            }
+            Event::Error(error) => {
+                self.x_errors += 1;
+                // Log the first few, then one in every hundred.
+                if self.x_errors <= 5 || self.x_errors.rem_euclid(100) == 0 {
+                    eprintln!("zdesk: X11 error #{}: {error:?}", self.x_errors);
                 }
-                _ => {}
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn window_mut(&mut self, id: u32) -> Option<&mut DesktopWindow> {
+        self.windows
+            .iter_mut()
+            .flat_map(MonitorWindows::windows_mut)
+            .find(|window| window.id == id)
+    }
+
+    fn refresh_monitors(&mut self) -> AppResult<()> {
+        self.monitor_due = None;
+        let result = self
+            .display
+            .monitors
+            .query(&self.display.conn)
+            .and_then(|layout| self.reconcile(layout));
+        match result {
+            Ok(()) => self.monitor_failures = 0,
+            Err(error) => {
+                self.monitor_failures += 1;
+                if self.monitor_failures >= MONITOR_FAILURES {
+                    return Err(format!("monitor layout could not be applied: {error}").into());
+                }
+                eprintln!("zdesk: monitor change failed ({error}); retrying");
+                self.monitor_due = Some(Instant::now() + Duration::from_secs(2));
             }
         }
+        Ok(())
+    }
 
-        if monitor_changed {
-            let current_monitors = monitor::query_all(&conn, screen_number)?;
-            reconcile_monitors(
-                &conn,
-                screen,
-                visual,
-                colormap,
-                settings,
-                &mut windows,
-                &current_monitors,
-            )?;
+    /// Match one window pair to each monitor, reusing existing windows.
+    fn reconcile(&mut self, layout: Layout) -> AppResult<()> {
+        // During a hotplug RandR can briefly report no monitor at all. Keep
+        // the current windows instead of stretching them over the whole root.
+        if layout.fallback && !self.windows.is_empty() && self.fallback_retries > 0 {
+            self.fallback_retries -= 1;
+            self.monitor_due = Some(Instant::now() + Duration::from_secs(1));
+            return Ok(());
         }
+        self.fallback_retries = FALLBACK_RETRIES;
+        while self.windows.len() > layout.monitors.len() {
+            if let Some(pair) = self.windows.pop() {
+                pair.destroy(&self.display);
+            }
+        }
+        for (index, &monitor) in layout.monitors.iter().enumerate() {
+            match self.windows.get_mut(index) {
+                Some(pair) if pair.monitor == monitor => {}
+                Some(pair) => {
+                    pair.main
+                        .move_to(&self.display, &self.settings.window, monitor)?;
+                    if let (Some(window), Some(config)) = (&pair.rings, &self.settings.rings_window)
+                    {
+                        window.move_to(&self.display, config, monitor)?;
+                    }
+                    pair.monitor = monitor;
+                }
+                None => self.windows.push(MonitorWindows::create(
+                    &self.display,
+                    monitor,
+                    self.settings,
+                )?),
+            }
+        }
+        self.display.conn.flush()?;
+        Ok(())
+    }
 
+    fn tick_clock(&mut self) -> AppResult<()> {
         let current = clock::local_clock()?;
-        if current != last_clock {
-            last_clock = current;
-            clock_text = prepare_clock(clock_font, settings, current.hour, current.minute)?;
-            main_scene = widget_fonts.prepare_main(settings, current)?;
-            for pair in &mut windows {
-                pair.main.dirty = true;
+        if current == self.clock {
+            return Ok(());
+        }
+        self.clock = current;
+        self.clock_text =
+            widgets::prepare_clock(self.clock_font, self.clock_size, self.settings, current)?;
+        let key = widgets::scene_key(self.settings, current);
+        if key != self.scene_key {
+            self.scene_key = key;
+            self.main_scene = self.fonts.prepare_main(self.settings, current)?;
+        }
+        for pair in &mut self.windows {
+            pair.main.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn tick_sensors(&mut self, now: Instant) -> AppResult<()> {
+        let (Some(due), Some(interval), Some(sampler)) =
+            (self.next_ring, self.ring_interval, self.sampler.as_mut())
+        else {
+            return Ok(());
+        };
+        if now < due {
+            return Ok(());
+        }
+        let readings = sampler.sample()?;
+        let changed = match self.ring_scene.as_mut() {
+            Some(scene) => self.fonts.update_rings(self.settings, scene, &readings)?,
+            None => false,
+        };
+        if changed {
+            for window in self
+                .windows
+                .iter_mut()
+                .filter_map(|pair| pair.rings.as_mut())
+            {
+                window.dirty = true;
             }
         }
+        // Keep a steady cadence, but never try to catch up missed samples.
+        let next = due + interval;
+        self.next_ring = Some(if next > now { next } else { now + interval });
+        Ok(())
+    }
 
-        if let (Some(due), Some(interval)) = (next_ring_refresh, ring_refresh) {
-            if Instant::now() >= due {
-                if let Some(sampler) = sampler.as_mut() {
-                    let readings = sampler.sample()?;
-                    if let Some(scene) = ring_scene.as_mut() {
-                        widget_fonts.update_rings(settings, scene, &readings)?;
-                    }
-                    for pair in &mut windows {
-                        if let Some(window) = pair.rings.as_mut() {
-                            window.dirty = true;
-                        }
-                    }
+    fn tick_guard(&mut self, now: Instant) {
+        if !self.settle_at.is_some_and(|due| now >= due) {
+            return;
+        }
+        match crate::startup_guard::clear_stable_marker() {
+            Ok(cleared) => {
+                if cleared {
+                    eprintln!("zdesk: startup stable for 60s; recovery marker cleared");
                 }
-                next_ring_refresh = Some(Instant::now() + interval);
+                self.settle_at = None;
+            }
+            Err(error) => {
+                if !self.settle_error_reported {
+                    eprintln!("zdesk: could not clear startup marker: {error}");
+                    self.settle_error_reported = true;
+                }
+                self.settle_at = Some(now + Duration::from_secs(10));
             }
         }
+    }
 
-        if settle_at.is_some_and(|due| Instant::now() >= due) {
-            match crate::startup_guard::clear_stable_marker() {
-                Ok(cleared) => {
-                    if cleared {
-                        eprintln!("zdesk: startup stable for 60s; recovery marker cleared");
-                    }
-                    settle_at = None;
-                }
-                Err(error) => {
-                    if !settle_error_reported {
-                        eprintln!("zdesk: could not clear startup marker: {error}");
-                        settle_error_reported = true;
-                    }
-                    settle_at = Some(Instant::now() + Duration::from_secs(10));
-                }
+    fn paint(&mut self) -> AppResult<()> {
+        let Self {
+            display,
+            windows,
+            strip,
+            clock_text,
+            main_scene,
+            ring_scene,
+            ..
+        } = self;
+        for pair in windows.iter_mut() {
+            if pair.main.dirty {
+                upload(display, strip, &pair.main, |strip, y| {
+                    clock_text.draw_strip(strip, y);
+                    main_scene.draw_strip(strip, y);
+                })?;
+                pair.main.dirty = false;
             }
-        }
-
-        for pair in &mut windows {
-            pair.main.upload(&conn, |strip, y| {
-                strip.fill(Color::TRANSPARENT);
-                clock_text.draw_strip(strip, y);
-                main_scene.draw_strip(strip, y);
-            })?;
-            if let Some(window) = pair.rings.as_mut() {
-                window.upload(&conn, |strip, y| {
-                    if let Some(scene) = &ring_scene {
+            if let Some(window) = pair.rings.as_mut().filter(|window| window.dirty) {
+                upload(display, strip, window, |strip, y| {
+                    if let Some(scene) = ring_scene.as_ref() {
                         scene.draw_strip(strip, y);
-                    } else {
-                        strip.fill(Color::TRANSPARENT);
                     }
                 })?;
+                window.dirty = false;
             }
         }
+        Ok(())
+    }
 
-        // Sleep until the next visible update or startup-guard check. X11
-        // events still wake poll immediately, including monitor hotplug.
-        let mut timeout = clock::milliseconds_to_next_minute()?;
-        for deadline in [next_ring_refresh, settle_at].into_iter().flatten() {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis();
+    /// Sleep until the next visible update, timer or X11 event.
+    fn sleep(&self) -> AppResult<()> {
+        let now = Instant::now();
+        let mut timeout = clock::milliseconds_to_next_minute()?.min(MAX_SLEEP_MS);
+        for deadline in [self.next_ring, self.settle_at, self.monitor_due]
+            .into_iter()
+            .flatten()
+        {
+            let remaining = deadline.saturating_duration_since(now).as_millis();
             timeout = timeout.min(remaining.min(i32::MAX as u128) as i32);
         }
         let mut descriptor = libc::pollfd {
-            fd: conn.stream().as_raw_fd(),
+            fd: self.display.conn.stream().as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: one valid pollfd for the duration of the call.
         let result = unsafe { libc::poll(&mut descriptor, 1, timeout) };
         if result < 0 {
             let error = std::io::Error::last_os_error();
@@ -522,22 +680,51 @@ pub fn run(
         } else if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return Err("XWayland connection closed".into());
         }
+        Ok(())
     }
 }
 
-fn prepare_clock(
-    font: &LiteFont,
-    settings: &Settings,
-    hour: i32,
-    minute: i32,
-) -> AppResult<PreparedText> {
-    font.prepare_text(
-        &format!("{hour:02}:{minute:02}"),
-        settings.clock.font_size,
-        settings.clock.center_x,
-        settings.clock.center_y,
-        settings.rgba,
-    )
+/// Paint and send a window in strips. The strip is cleared before `paint`
+/// draws into it, then converted to BGRA in place for the wire.
+fn upload<F>(
+    display: &Display,
+    strip: &mut Canvas,
+    window: &DesktopWindow,
+    mut paint: F,
+) -> AppResult<()>
+where
+    F: FnMut(&mut Canvas, u32),
+{
+    let rows_per_request = display.rows_per_request(window.width, window.height)?;
+    strip.reshape(u32::from(window.width), rows_per_request as u32);
+    let stride = usize::from(window.width) * 4;
+    let height = usize::from(window.height);
+    let mut y = 0;
+    while y < height {
+        let rows = rows_per_request.min(height - y);
+        strip.clear();
+        paint(strip, y as u32);
+        // Premultiplied RGBA to little-endian ARGB32 (BGRA bytes).
+        let bytes = &mut strip.data_mut()[..rows * stride];
+        for pixel in bytes.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        // No round trip per strip: an error arrives later as an event.
+        display.conn.put_image(
+            ImageFormat::Z_PIXMAP,
+            window.id,
+            display.gc,
+            window.width,
+            rows as u16,
+            0,
+            y as i16,
+            0,
+            32,
+            bytes,
+        )?;
+        y += rows;
+    }
+    Ok(())
 }
 
 fn find_argb_visual(conn: &RustConnection, screen_number: usize) -> AppResult<u32> {
@@ -565,14 +752,18 @@ fn find_argb_visual(conn: &RustConnection, screen_number: usize) -> AppResult<u3
             let direct = info.direct;
             if info.type_ != PictType::DIRECT
                 || info.depth != 32
-                || direct.red_shift != 16
-                || direct.green_shift != 8
-                || direct.blue_shift != 0
-                || direct.alpha_shift != 24
-                || direct.red_mask != 255
-                || direct.green_mask != 255
-                || direct.blue_mask != 255
-                || direct.alpha_mask != 255
+                || (
+                    direct.red_shift,
+                    direct.green_shift,
+                    direct.blue_shift,
+                    direct.alpha_shift,
+                ) != (16, 8, 0, 24)
+                || (
+                    direct.red_mask,
+                    direct.green_mask,
+                    direct.blue_mask,
+                    direct.alpha_mask,
+                ) != (255, 255, 255, 255)
             {
                 continue;
             }
@@ -590,90 +781,22 @@ fn find_argb_visual(conn: &RustConnection, screen_number: usize) -> AppResult<u3
     Err("XWayland has no premultiplied ARGB32 visual with alpha".into())
 }
 
-fn position(window: &WindowConfig, monitor: Rect) -> AppResult<(i16, i16)> {
-    let (base_x, base_y) = match window.anchor {
-        Anchor::Center => (
-            i32::from(monitor.x) + (i32::from(monitor.width) - i32::from(window.width)) / 2,
-            i32::from(monitor.y) + (i32::from(monitor.height) - i32::from(window.height)) / 2,
-        ),
-        Anchor::TopLeft => (i32::from(monitor.x), i32::from(monitor.y)),
-        Anchor::BottomCenter => (
-            i32::from(monitor.x) + (i32::from(monitor.width) - i32::from(window.width)) / 2,
-            i32::from(monitor.y) + i32::from(monitor.height) - i32::from(window.height),
-        ),
+/// Window origin on a monitor. Large offsets are clamped to the X11
+/// coordinate range instead of stopping the widget.
+fn position(window: &WindowConfig, monitor: Rect) -> (i16, i16) {
+    let (mx, my) = (i32::from(monitor.x), i32::from(monitor.y));
+    let (mw, mh) = (i32::from(monitor.width), i32::from(monitor.height));
+    let (ww, wh) = (i32::from(window.width), i32::from(window.height));
+    let (x, y) = match window.anchor {
+        Anchor::Center => (mx + (mw - ww) / 2, my + (mh - wh) / 2),
+        Anchor::TopLeft => (mx, my),
+        Anchor::BottomCenter => (mx + (mw - ww) / 2, my + mh - wh),
     };
-    let x = (base_x + i32::from(window.offset_x)).try_into()?;
-    let y = (base_y + i32::from(window.offset_y)).try_into()?;
-    Ok((x, y))
-}
-
-fn atom(conn: &RustConnection, name: &[u8]) -> AppResult<u32> {
-    Ok(conn.intern_atom(false, name)?.reply()?.atom)
-}
-
-fn new_strip(conn: &RustConnection, width: u16, height: u16) -> AppResult<Pixmap> {
-    if width == 0 || height == 0 {
-        return Err("compositor configured a zero-size window".into());
-    }
-    let stride = usize::from(width) * 4;
-    // Core X11 requests may be limited to 65535 four-byte units. Leave ample
-    // space for the PutImage header and cap the reusable client buffer at 32 rows.
-    let maximum = usize::from(conn.setup().maximum_request_length) * 4;
-    let rows_per_request = (maximum.saturating_sub(64) / stride)
-        .min(STRIP_ROWS)
-        .min(usize::from(height));
-    if rows_per_request == 0 {
-        return Err("window is too wide for XWayland PutImage".into());
-    }
-    Pixmap::new(u32::from(width), rows_per_request as u32)
-        .ok_or_else(|| "could not allocate the clock strip".into())
-}
-
-fn upload<F>(
-    conn: &RustConnection,
-    window: u32,
-    gc: u32,
-    strip: &mut Pixmap,
-    height: u16,
-    wire: &mut Vec<u8>,
-    mut paint: F,
-) -> AppResult<()>
-where
-    F: FnMut(&mut Pixmap, u32),
-{
-    let stride = strip.width() as usize * 4;
-    let height = usize::from(height);
-    let rows_per_request = strip.height() as usize;
-    let mut y = 0;
-    while y < height {
-        let rows = rows_per_request.min(height - y);
-        paint(strip, y as u32);
-        // Reuse the wire allocation instead of extending it once per pixel.
-        wire.resize(rows * stride, 0);
-        for (rgba, bgra) in strip.data()[..rows * stride]
-            .chunks_exact(4)
-            .zip(wire.chunks_exact_mut(4))
-        {
-            // tiny-skia stores premultiplied RGBA; little-endian ARGB32 is BGRA.
-            bgra.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
-        }
-        conn.put_image(
-            ImageFormat::Z_PIXMAP,
-            window,
-            gc,
-            strip.width() as u16,
-            rows as u16,
-            0,
-            y as i16,
-            0,
-            32,
-            &wire,
-        )?
-        .check()?;
-        y += rows;
-    }
-    conn.flush()?;
-    Ok(())
+    let clamp = |value: i32| value.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    (
+        clamp(x + i32::from(window.offset_x)),
+        clamp(y + i32::from(window.offset_y)),
+    )
 }
 
 #[cfg(test)]
@@ -701,8 +824,8 @@ mod tests {
             offset_x: 20,
             offset_y: -10,
         };
-        assert_eq!(position(&main, primary).unwrap(), (670, 205));
-        assert_eq!(position(&main, hdmi).unwrap(), (2590, 205));
+        assert_eq!(position(&main, primary), (670, 205));
+        assert_eq!(position(&main, hdmi), (2590, 205));
 
         let rings = WindowConfig {
             width: 420,
@@ -711,7 +834,25 @@ mod tests {
             offset_x: 0,
             offset_y: -30,
         };
-        assert_eq!(position(&rings, primary).unwrap(), (750, 935));
-        assert_eq!(position(&rings, hdmi).unwrap(), (2670, 935));
+        assert_eq!(position(&rings, primary), (750, 935));
+        assert_eq!(position(&rings, hdmi), (2670, 935));
+    }
+
+    #[test]
+    fn extreme_offsets_are_clamped_instead_of_failing() {
+        let far = Rect {
+            x: 32000,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let window = WindowConfig {
+            width: 64,
+            height: 64,
+            anchor: Anchor::TopLeft,
+            offset_x: 2000,
+            offset_y: -2000,
+        };
+        assert_eq!(position(&window, far), (i16::MAX, -2000));
     }
 }

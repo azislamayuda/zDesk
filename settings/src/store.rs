@@ -6,7 +6,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{value, DocumentMut, Item, Table, Value};
+
+/// Theme presets understood by the widget, in the Settings list order.
+pub const THEME_PRESETS: [&str; 5] = ["default", "minimal_dark", "nord", "cyberpunk", "custom"];
+/// Clock formats understood by the widget.
+pub const TIME_FORMATS: [&str; 2] = ["24h", "12h"];
 
 pub struct Store {
     path: PathBuf,
@@ -37,6 +42,79 @@ impl Store {
             original,
             document,
         })
+    }
+
+    pub fn theme_preset(&self) -> Result<String, String> {
+        let Some(section) = self.document.as_table().get("theme") else {
+            return Ok("default".to_owned());
+        };
+        let table = section.as_table().ok_or("[theme] must be a TOML table")?;
+        table
+            .get("preset")
+            .and_then(Item::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| "theme.preset must be text".to_owned())
+    }
+
+    pub fn clock_format(&self) -> Result<String, String> {
+        let clock = self
+            .document
+            .as_table()
+            .get("clock")
+            .and_then(Item::as_table)
+            .ok_or("[clock] is missing")?;
+        Ok(clock
+            .get("format")
+            .and_then(Item::as_str)
+            .unwrap_or("24h")
+            .to_owned())
+    }
+
+    pub fn set_clock_format(&mut self, format: &str) -> Result<(), String> {
+        if !TIME_FORMATS.contains(&format) {
+            return Err("Unknown time format".into());
+        }
+        let clock = self
+            .document
+            .as_table_mut()
+            .get_mut("clock")
+            .and_then(Item::as_table_mut)
+            .ok_or("[clock] is missing")?;
+        if let Some(existing) = clock.get_mut("format") {
+            let original = existing
+                .as_value_mut()
+                .ok_or("clock.format is not a value")?;
+            *original = Value::from(format);
+        } else {
+            clock.insert("format", value(format));
+        }
+        Ok(())
+    }
+
+    pub fn set_theme_preset(&mut self, preset: &str) -> Result<(), String> {
+        if !THEME_PRESETS.contains(&preset) {
+            return Err("Unknown theme preset".into());
+        }
+        if !self.document.as_table().contains_key("theme") {
+            self.document
+                .as_table_mut()
+                .insert("theme", Item::Table(Table::new()));
+        }
+        let table = self
+            .document
+            .as_table_mut()
+            .get_mut("theme")
+            .and_then(Item::as_table_mut)
+            .ok_or("[theme] must be a TOML table")?;
+        if let Some(existing) = table.get_mut("preset") {
+            let value = existing
+                .as_value_mut()
+                .ok_or("theme.preset must be a value")?;
+            *value = Value::from(preset);
+        } else {
+            table.insert("preset", value(preset));
+        }
+        Ok(())
     }
 
     pub fn get_f64(&self, section: &str, key: &str) -> Result<f64, String> {
@@ -309,6 +387,33 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn clock_format_defaults_to_24h_and_can_be_saved_as_12h() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        assert_eq!(store.clock_format().unwrap(), "24h");
+        store.set_clock_format("12h").unwrap();
+        store.save().unwrap();
+        assert_eq!(fixture.store().clock_format().unwrap(), "12h");
+        assert!(fs::read_to_string(&fixture.config)
+            .unwrap()
+            .contains("# user's comment"));
+    }
+
+    #[test]
+    fn missing_theme_can_be_added_without_losing_comments() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        assert_eq!(store.theme_preset().unwrap(), "default");
+        store.set_theme_preset("nord").unwrap();
+        store.save().unwrap();
+        let saved = fs::read_to_string(&fixture.config).unwrap();
+        assert!(saved.contains("# user's comment"));
+        assert!(saved.contains("[theme]"));
+        assert!(saved.contains(r#"preset = "nord""#));
+        assert_eq!(fixture.store().theme_preset().unwrap(), "nord");
     }
 
     #[test]

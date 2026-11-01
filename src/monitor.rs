@@ -15,18 +15,60 @@ pub struct Rect {
     pub height: u16,
 }
 
-/// Returns every active monitor in X11 root coordinates. A stable ordering
-/// allows the window manager to compare layouts after RandR hotplug events.
-/// When RandR is unavailable, a single window can still cover the root.
-pub fn query_all(conn: &RustConnection, screen_number: usize) -> AppResult<Vec<Rect>> {
-    let (root_window, root) = root_rect(conn, screen_number)?;
-    Ok(select_all(
-        randr_monitors(conn, root_window).as_deref().unwrap_or(&[]),
-        root,
-    ))
+/// RandR 1.5 support is checked once per connection, then every query is a
+/// single GetMonitors request (plus the root geometry for the fallback).
+pub struct MonitorSource {
+    root: u32,
+    screen_number: usize,
+    randr: bool,
 }
 
-fn root_rect(conn: &RustConnection, screen_number: usize) -> AppResult<(u32, Rect)> {
+/// Monitor rectangles in root coordinates, in a stable order.
+pub struct Layout {
+    pub monitors: Vec<Rect>,
+    /// True when RandR reported nothing usable and the root window is used.
+    pub fallback: bool,
+}
+
+impl MonitorSource {
+    pub fn new(conn: &RustConnection, screen_number: usize) -> AppResult<Self> {
+        let root = conn
+            .setup()
+            .roots
+            .get(screen_number)
+            .ok_or("X11 screen number is not present in the server setup")?
+            .root;
+        let randr = conn
+            .randr_query_version(1, 5)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| (reply.major_version, reply.minor_version) >= (1, 5));
+        Ok(Self {
+            root,
+            screen_number,
+            randr,
+        })
+    }
+
+    pub fn randr(&self) -> bool {
+        self.randr
+    }
+
+    pub fn query(&self, conn: &RustConnection) -> AppResult<Layout> {
+        let monitors = if self.randr {
+            conn.randr_get_monitors(self.root, true)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+                .map(|reply| reply.monitors)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok(select_all(&monitors, root_rect(conn, self.screen_number)?))
+    }
+}
+
+fn root_rect(conn: &RustConnection, screen_number: usize) -> AppResult<Rect> {
     let screen = conn
         .setup()
         .roots
@@ -46,49 +88,10 @@ fn root_rect(conn: &RustConnection, screen_number: usize) -> AppResult<(u32, Rec
             root.height = geometry.height;
         }
     }
-
-    Ok((screen.root, root))
+    Ok(root)
 }
 
-fn randr_monitors(conn: &RustConnection, root_window: u32) -> Option<Vec<MonitorInfo>> {
-    // The extension and its version are optional on an X11 server. These
-    // requests happen at startup or when the monitor layout changes, outside
-    // the regular drawing path.
-    let extension_present = match conn
-        .query_extension(b"RANDR")
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-    {
-        Some(reply) => reply.present,
-        _ => return None,
-    };
-    if !extension_present {
-        return None;
-    }
-    let version = match conn
-        .randr_query_version(1, 5)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-    {
-        Some(reply) => reply,
-        None => return None,
-    };
-    if (version.major_version, version.minor_version) < (1, 5) {
-        return None;
-    }
-
-    let monitors = match conn
-        .randr_get_monitors(root_window, true)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok())
-    {
-        Some(reply) => reply,
-        None => return None,
-    };
-    Some(monitors.monitors)
-}
-
-fn select_all(monitors: &[MonitorInfo], root: Rect) -> Vec<Rect> {
+fn select_all(monitors: &[MonitorInfo], root: Rect) -> Layout {
     let mut rectangles: Vec<_> = monitors
         .iter()
         .filter(|monitor| monitor.width > 0 && monitor.height > 0)
@@ -101,10 +104,14 @@ fn select_all(monitors: &[MonitorInfo], root: Rect) -> Vec<Rect> {
         .collect();
     rectangles.sort_unstable_by_key(|rect| (rect.x, rect.y, rect.width, rect.height));
     rectangles.dedup();
-    if rectangles.is_empty() {
+    let fallback = rectangles.is_empty();
+    if fallback {
         rectangles.push(root);
     }
-    rectangles
+    Layout {
+        monitors: rectangles,
+        fallback,
+    }
 }
 
 #[cfg(test)]
@@ -137,7 +144,7 @@ mod tests {
             height: 1080,
         };
         assert_eq!(
-            select_all(&monitors, root),
+            select_all(&monitors, root).monitors,
             vec![Rect {
                 x: 1920,
                 y: 0,
@@ -171,7 +178,7 @@ mod tests {
             height: 1080,
         };
         assert_eq!(
-            select_all(&[right.clone(), left, right], root),
+            select_all(&[right.clone(), left, right], root).monitors,
             vec![
                 Rect {
                     x: 0,
@@ -204,7 +211,10 @@ mod tests {
             height: 0,
             ..Default::default()
         };
-        assert_eq!(select_all(&[], root), vec![root]);
-        assert_eq!(select_all(&[inactive], root), vec![root]);
+        assert_eq!(select_all(&[], root).monitors, vec![root]);
+        assert!(select_all(&[], root).fallback);
+        let inactive = select_all(&[inactive], root);
+        assert_eq!(inactive.monitors, vec![root]);
+        assert!(inactive.fallback);
     }
 }

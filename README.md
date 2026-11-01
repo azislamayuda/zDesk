@@ -4,7 +4,7 @@
 
 zDesk is a Conky-inspired desktop widget application that displays a digital clock, weekday indicator, personalized greeting, and circular CPU, temperature, and RAM indicators. The widget runs as a small native Rust process using X11/XWayland. A separate GTK4/libadwaita application provides graphical settings.
 
-**Current version:** `v0.1.2`  
+**Current version:** `v0.1.3`  
 **Author:** Azis Lamayuda  
 **License:** [MIT](LICENSE)
 
@@ -12,16 +12,19 @@ zDesk is a Conky-inspired desktop widget application that displays a digital clo
 
 ## Features
 
-- Digital clock with customizable font, size, color, and position.
+- Digital clock with customizable 24/12-hour format, font, size, color, and position.
+- Five theme presets (Default, Minimal Dark, Nord, Cyberpunk, Custom), applied to all widget colors without changing saved custom colors.
 - Weekday labels with an active-day indicator.
-- Time-dependent greetings with customizable text and name.
+- Time-dependent greetings with customizable text, name, suffix, start hours, and live Settings preview.
 - Circular CPU usage, CPU temperature, and RAM usage widgets.
 - Transparent, click-through desktop windows.
 - Support for multiple monitors via XRandR, using one widget process.
 - Lightweight drawing without loading GTK into the widget process.
 - Separate **zDesk Settings** GUI built with GTK4 and libadwaita.
 - TOML configuration with validation and **Save & Apply**.
-- Optional delayed autostart using a systemd user timer and startup guard.
+- Optional autostart that waits for GNOME to finish logging in (usually a few seconds), with a crash-recovery guard.
+- Settings controls for autostart, start/stop/restart, recovery-guard reset, and status/diagnostics (versions, service state, RAM, config check, journal).
+- GitHub Actions workflow for automatic/manual **draft-only** releases on version bumps.
 
 ## Requirements
 
@@ -82,7 +85,7 @@ zdesk --version
 zdesk --check-config ~/.config/zdesk/config.toml
 ```
 
-Expected version: `zDesk 0.1.2`. Configuration validation also checks referenced font files and does not open a desktop window.
+Expected version: `zDesk 0.1.3`. Configuration validation also checks referenced font files and does not open a desktop window.
 
 ## Running zDesk safely
 
@@ -116,17 +119,48 @@ Open **zDesk Settings** from the GNOME application menu, or run:
 zdesk-settings
 ```
 
-The editor provides settings for the clock, weekday labels, greeting, positions, ring layout, colors, and sensor refresh interval. Click **Save & Apply** to validate and save edits. If the widget service is active, Settings requests a service restart to apply the updated configuration. The settings file's unrelated values and comments are preserved, and a backup is created when saving changes.
+The editor provides settings for the clock, weekday labels, greeting, positions, ring layout, colors, and sensor refresh interval. v0.1.3 additionally offers theme selection and live theme color preview, per-time greeting messages and preview, editable clock/weekday/greeting/rings font paths, active/inactive weekday dot colors, individual CPU/TEMP/RAM ring colors, and ring background opacity using `#RRGGBBAA`.
 
-The Settings application runs only when opened; GTK4/libadwaita is not loaded by the widget itself. More advanced options can be changed directly in the TOML file.
+**Startup & Service** (top of the window):
+
+- **Start automatically after login** enables or disables the systemd **user timer** only. Turning it on never starts the widget immediately; turning it off cancels a pending start but leaves a running widget alone. `zdesk.service` is never enabled directly.
+- **Start / Stop / Restart** control the widget now.
+- **Recovery guard** shows whether autostart is paused after an unclean start, with **Reset** to allow the next autostart.
+
+**Status & Diagnostics** shows the widget and Settings versions (and warns if they differ), service state, PID, RAM, last result and restart count, whether the installed widget accepts your configuration, and the last journal lines of this boot. The copy button puts a complete report on the clipboard. Everything runs as your user, without `sudo`. Click **Save & Apply** to validate and save edits. If the widget service is active, Settings requests a service restart to apply the updated configuration. The settings file's unrelated values and comments are preserved, and a backup is created when saving changes.
+
+The Settings application runs only when opened; GTK4/libadwaita is not loaded by the widget itself. More advanced options can be changed directly in the TOML file. Existing v0.1.2 configuration files without `[theme]` are valid: **Default** means the original v0.1.2 colors. Preset themes change rendered colors only, keeping the configured colors intact; select **Custom** to view/edit those colors again. Some fonts may lack a custom greeting character; `--check-config` checks supported glyphs before applying.
+
+For the precise theme mapping and safe draft workflow see `docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md`.
 
 ## Optional autostart and GNOME safety
 
 > **Important:** An earlier iteration of this project was associated with a GNOME/XWayland login-loop incident. Delayed startup and the guard reduce the risk of repeated automatic launches, but **cannot guarantee that the compositor will never fail**.
 
-The installed `zdesk.service` does not restart automatically (`Restart=no`). The optional `zdesk.timer` starts the service approximately 30 seconds after the timer activates. A startup marker is cleared after 60 seconds of stable runtime or a normal stop; if startup fails unexpectedly, the guard can prevent subsequent automatic attempts.
+The installed `zdesk.service` does not restart automatically (`Restart=no`). Since v0.1.3 the startup sequence is:
 
-In v0.1.1 the default timer delay is shortened from 45 to **30 seconds**. It is measured from timer activation, not from entering the GNOME password. Shorter delays have not been validated on every GNOME/XWayland version; start with autostart disabled after upgrading and verify a full logout/login cycle. The installer deliberately disables an existing zDesk timer until you opt in again. To restore the previously tested 45-second delay, edit `~/.config/systemd/user/zdesk.timer` and set `OnActiveSec=45s`, then run `systemctl --user daemon-reload` before re-enabling the timer. Avoid an immediate 0-second start on systems with a history of login loops.
+1. `zdesk.timer` fires 2 seconds after the graphical session starts.
+2. `login-guard.sh check` skips the start if an earlier attempt did not finish cleanly.
+3. `login-guard.sh wait-ready` waits until GNOME reports that the session is running (`org.gnome.SessionManager.IsSessionRunning`) and `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` are available, then waits 3 more seconds. Without GNOME's session manager it falls back to the old 30-second delay. If GNOME is not ready within 90 seconds, the start is skipped.
+4. `login-guard.sh arm` writes the recovery marker; the widget then waits for GNOME's window manager on XWayland before showing any window, and clears the marker after 60 seconds of stable running.
+
+Earlier versions used a fixed 30-second delay because starting an X11 client while GNOME was still starting could hang the login. The readiness check targets that cause directly instead of guessing a time. The waits can be tuned with a drop-in (`systemctl --user edit zdesk.service`), for example:
+
+```ini
+[Service]
+Environment=ZDESK_SETTLE_DELAY=10
+Environment=ZDESK_READY_TIMEOUT=120
+```
+
+To go back to the v0.1.2 behavior (fixed 30-second delay), add a timer drop-in with `systemctl --user edit zdesk.timer`:
+
+```ini
+[Timer]
+OnActiveSec=
+OnActiveSec=30s
+```
+
+As before, the installer disables autostart during an upgrade; verify a full logout/login cycle before enabling it again.
 
 Only after successful manual tests and a normal logout/login test, enable autostart:
 
@@ -185,9 +219,21 @@ For a one-minute resource measurement while the widget is running:
 bash scripts/benchmark.sh 60
 ```
 
-zDesk v0.1.2 reuses sensor text buffers and skips regenerating identical ring value text. Sensor arcs and readings still refresh according to `rings.refresh_ms`. These changes target allocation overhead; lower RSS or CPU usage is not guaranteed and should be measured on the same desktop before and after upgrading.
+zDesk v0.1.2 and newer reuse sensor text buffers and skip regenerating identical ring value text; v0.1.3 also skips repainting the ring window when neither the number nor the visible arc changed. Sensor arcs and readings still refresh according to `rings.refresh_ms`. These changes target allocation overhead; lower RSS or CPU usage is not guaranteed and should be measured on the same desktop before and after upgrading.
 
 The benchmark script reads CPU and memory statistics from `/proc`; it can also report Conky statistics when Conky is running. Results depend on the machine, monitor arrangement, and workload. One initial Ubuntu desktop test of zDesk v0.1.0 measured approximately **4.8 MiB RSS** and **0.1–0.2% CPU** in short samples; this is not a long-term performance guarantee.
+
+### Compare release binary sizes without installing
+
+```bash
+bash scripts/compare-release-size.sh
+```
+
+This compiles three separate release targets for `opt-level = 3`, `s` and `z`. v0.1.3 ships `opt-level = "s"` after comparing size, memory, CPU and rendering, and no longer links `serde`, `toml` or `tiny-skia` into the widget (they remain dev-dependencies used by tests to cross-check zDesk's own TOML reader and rasterizer).
+
+### Draft a GitHub release
+
+After pushing a version change in both Cargo manifests to `main` using GitHub Desktop, the `zDesk Draft Release` workflow can run automatically. Or open **Actions → zDesk Draft Release → Run workflow**. It tests both Rust applications and creates an unpublished draft `vX.Y.Z` with notes from `CHANGELOG.md`. It never publishes automatically. GitHub Actions uses Ubuntu 26.04 to meet libadwaita >=1.9. A version bump without successful tests creates no draft. See `docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md`.
 
 ## Troubleshooting
 
@@ -198,7 +244,8 @@ The benchmark script reads CPU and memory statistics from `/proc`; it can also r
 | XWayland environment unavailable | Compare `DISPLAY`, `WAYLAND_DISPLAY`, and `XAUTHORITY` with `systemctl --user show-environment`. |
 | Window placement differs | Inspect `xrandr --listmonitors`; GNOME/Mutter ultimately controls XWayland window placement. |
 | Settings changes are not visible | Check whether the service is active, then use **Save & Apply** or restart it manually. |
-| Startup guard skips launch | Review the journal; reset the guard only after GNOME is stable. |
+| Startup guard skips launch | Review the journal; reset the guard only after GNOME is stable (Settings → Recovery guard → Reset). |
+| Autostart skipped: "desktop not ready" | GNOME did not report a running session within 90 s; check `journalctl --user -b -u zdesk.service` and raise `ZDESK_READY_TIMEOUT` if your login is slow. |
 
 ## Repository layout
 

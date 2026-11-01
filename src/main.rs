@@ -3,8 +3,11 @@ mod config;
 mod lite_font;
 mod metrics;
 mod monitor;
+mod raster;
 mod shapes;
 mod startup_guard;
+mod theme;
+mod toml_lite;
 mod widgets;
 mod x11;
 
@@ -43,14 +46,8 @@ fn run() -> AppResult<()> {
         None => config::Settings::load()?,
     };
     let font = lite_font::LiteFont::load(&settings.font_path)?;
-    // Check and cache every character that a clock can show before starting X11.
-    let _ = font.prepare_text(
-        "0123456789:",
-        settings.clock.font_size,
-        settings.clock.center_x,
-        settings.clock.center_y,
-        settings.rgba,
-    )?;
+    // Validates every clock glyph and fixes the clock size before X11 starts.
+    let clock_size = widgets::clock_font_size(&font, &settings)?;
     let widget_fonts = widgets::Fonts::load(&settings)?;
 
     if check_only {
@@ -61,5 +58,5 @@ fn run() -> AppResult<()> {
         return Ok(());
     }
 
-    x11::run(&settings, &font, &widget_fonts)
+    x11::run(&settings, &font, clock_size, &widget_fonts)
 }

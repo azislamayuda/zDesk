@@ -1,9 +1,7 @@
+use crate::toml_lite::{self, Table, Value};
 use crate::AppResult;
-use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub window: Window,
     pub clock: Clock,
@@ -12,16 +10,13 @@ pub struct Settings {
     pub greeting: Option<Greeting>,
     pub rings_window: Option<Window>,
     pub rings: Option<Rings>,
-    #[serde(skip)]
+    // Optional: existing v0.1.2 configuration files remain unchanged.
+    pub theme: Option<crate::theme::Theme>,
     pub font_path: PathBuf,
-    #[serde(skip)]
     pub config_path: PathBuf,
-    #[serde(skip)]
     pub rgba: [u8; 4],
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Window {
     pub width: u16,
     pub height: u16,
@@ -30,26 +25,28 @@ pub struct Window {
     pub offset_y: i16,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy)]
 pub enum Anchor {
     Center,
     TopLeft,
     BottomCenter,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TimeFormat {
+    H24,
+    H12,
+}
+
 pub struct Clock {
     pub font_path: String,
+    pub format: TimeFormat,
     pub font_size: f32,
     pub color: String,
     pub center_x: i32,
     pub center_y: i32,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Weekday {
     // Monday through Sunday, matching the Conky design.
     pub labels: [String; 7],
@@ -65,22 +62,14 @@ pub struct Weekday {
     pub active_color_mon_wed: String,
     pub active_color_thu_sat: String,
     pub active_color_sun: String,
-    #[serde(skip)]
     pub label_font_file: PathBuf,
-    #[serde(skip)]
     pub label_rgba: [u8; 4],
-    #[serde(skip)]
     pub inactive_rgba: [u8; 4],
-    #[serde(skip)]
     pub active_mon_wed_rgba: [u8; 4],
-    #[serde(skip)]
     pub active_thu_sat_rgba: [u8; 4],
-    #[serde(skip)]
     pub active_sun_rgba: [u8; 4],
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Greeting {
     pub font_path: String,
     pub font_size: f32,
@@ -98,16 +87,11 @@ pub struct Greeting {
     pub suffix: String,
     pub color: String,
     pub name_color: String,
-    #[serde(skip)]
     pub font_file: PathBuf,
-    #[serde(skip)]
     pub rgba: [u8; 4],
-    #[serde(skip)]
     pub name_rgba: [u8; 4],
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Rings {
     pub refresh_ms: u64,
     pub font_path: String,
@@ -125,18 +109,12 @@ pub struct Rings {
     pub cpu: Ring,
     pub temperature: Ring,
     pub ram: Ring,
-    #[serde(skip)]
     pub font_file: PathBuf,
-    #[serde(skip)]
     pub background_rgba: [u8; 4],
-    #[serde(skip)]
     pub label_rgba: [u8; 4],
-    #[serde(skip)]
     pub value_rgba: [u8; 4],
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Ring {
     pub center_x: i32,
     pub center_y: i32,
@@ -144,7 +122,6 @@ pub struct Ring {
     pub unit: String,
     pub max_value: f32,
     pub foreground_color: String,
-    #[serde(skip)]
     pub foreground_rgba: [u8; 4],
 }
 
@@ -159,14 +136,14 @@ impl Settings {
     pub fn load_from_path(path: &Path) -> AppResult<Self> {
         let home = std::env::var_os("HOME").ok_or("HOME is unset")?;
         let home = PathBuf::from(home);
-        let source = std::fs::read_to_string(&path).map_err(|error| {
+        let source = std::fs::read_to_string(path).map_err(|error| {
             format!(
                 "cannot read {}: {error}; install config/default.toml first",
                 path.display()
             )
         })?;
-        let mut settings: Self = toml::from_str(&source)
-            .map_err(|error| format!("invalid {}: {error}", path.display()))?;
+        let mut settings =
+            Self::parse(&source).map_err(|error| format!("invalid {}: {error}", path.display()))?;
         settings.validate()?;
 
         settings.font_path = expand_home(&home, &settings.clock.font_path, "clock font_path")?;
@@ -211,7 +188,39 @@ impl Settings {
             }
             check_file(&rings.font_file, "rings font_path")?;
         }
+        // Named presets only replace cached colors, never the user's TOML values.
+        crate::theme::apply(&mut settings)?;
         settings.config_path = path.to_path_buf();
+        Ok(settings)
+    }
+
+    /// Decode the TOML document. Unknown keys are rejected, as with the
+    /// previous serde `deny_unknown_fields` configuration.
+    fn parse(source: &str) -> Result<Self, String> {
+        let mut root = Fields::new("top level", toml_lite::parse(source)?);
+        let settings = Self {
+            window: window(root.table("window")?)?,
+            clock: clock(root.table("clock")?)?,
+            weekday: root.optional_table("weekday")?.map(weekday).transpose()?,
+            greeting: root.optional_table("greeting")?.map(greeting).transpose()?,
+            rings_window: root
+                .optional_table("rings_window")?
+                .map(window)
+                .transpose()?,
+            rings: root.optional_table("rings")?.map(rings).transpose()?,
+            theme: root
+                .optional_table("theme")?
+                .map(|mut fields| {
+                    let preset = fields.get("preset")?;
+                    fields.finish()?;
+                    Ok::<_, String>(crate::theme::Theme { preset })
+                })
+                .transpose()?,
+            font_path: PathBuf::new(),
+            config_path: PathBuf::new(),
+            rgba: [0; 4],
+        };
+        root.finish()?;
         Ok(settings)
     }
 
@@ -344,6 +353,300 @@ impl Settings {
     }
 }
 
+fn window(mut f: Fields) -> Result<Window, String> {
+    let anchor = match f.get::<String>("anchor")?.as_str() {
+        "center" => Anchor::Center,
+        "top_left" => Anchor::TopLeft,
+        "bottom_center" => Anchor::BottomCenter,
+        other => {
+            return Err(format!(
+                "[{}] anchor: unknown value '{other}' (center, top_left, bottom_center)",
+                f.name
+            ))
+        }
+    };
+    let window = Window {
+        width: f.get("width")?,
+        height: f.get("height")?,
+        anchor,
+        offset_x: f.get("offset_x")?,
+        offset_y: f.get("offset_y")?,
+    };
+    f.finish()?;
+    Ok(window)
+}
+
+fn clock(mut f: Fields) -> Result<Clock, String> {
+    let format = match f.optional::<String>("format")?.as_deref() {
+        None | Some("24h") => TimeFormat::H24,
+        Some("12h") => TimeFormat::H12,
+        Some(_) => return Err("clock format must be 12h or 24h".into()),
+    };
+    let clock = Clock {
+        font_path: f.get("font_path")?,
+        format,
+        font_size: f.get("font_size")?,
+        color: f.get("color")?,
+        center_x: f.get("center_x")?,
+        center_y: f.get("center_y")?,
+    };
+    f.finish()?;
+    Ok(clock)
+}
+
+fn weekday(mut f: Fields) -> Result<Weekday, String> {
+    let weekday = Weekday {
+        labels: f.get("labels")?,
+        center_x: f.get("center_x")?,
+        label_center_y: f.get("label_center_y")?,
+        label_font_path: f.get("label_font_path")?,
+        label_font_size: f.get("label_font_size")?,
+        label_color: f.get("label_color")?,
+        dot_center_y: f.get("dot_center_y")?,
+        dot_radius: f.get("dot_radius")?,
+        dot_stroke_width: f.get("dot_stroke_width")?,
+        inactive_color: f.get("inactive_color")?,
+        active_color_mon_wed: f.get("active_color_mon_wed")?,
+        active_color_thu_sat: f.get("active_color_thu_sat")?,
+        active_color_sun: f.get("active_color_sun")?,
+        label_font_file: PathBuf::new(),
+        label_rgba: [0; 4],
+        inactive_rgba: [0; 4],
+        active_mon_wed_rgba: [0; 4],
+        active_thu_sat_rgba: [0; 4],
+        active_sun_rgba: [0; 4],
+    };
+    f.finish()?;
+    Ok(weekday)
+}
+
+fn greeting(mut f: Fields) -> Result<Greeting, String> {
+    let greeting = Greeting {
+        font_path: f.get("font_path")?,
+        font_size: f.get("font_size")?,
+        center_x: f.get("center_x")?,
+        center_y: f.get("center_y")?,
+        morning_start: f.get("morning_start")?,
+        afternoon_start: f.get("afternoon_start")?,
+        evening_start: f.get("evening_start")?,
+        night_start: f.get("night_start")?,
+        morning_text: f.get("morning_text")?,
+        afternoon_text: f.get("afternoon_text")?,
+        evening_text: f.get("evening_text")?,
+        night_text: f.get("night_text")?,
+        name: f.get("name")?,
+        suffix: f.get("suffix")?,
+        color: f.get("color")?,
+        name_color: f.get("name_color")?,
+        font_file: PathBuf::new(),
+        rgba: [0; 4],
+        name_rgba: [0; 4],
+    };
+    f.finish()?;
+    Ok(greeting)
+}
+
+fn rings(mut f: Fields) -> Result<Rings, String> {
+    let rings = Rings {
+        refresh_ms: f.get("refresh_ms")?,
+        font_path: f.get("font_path")?,
+        label_font_size: f.get("label_font_size")?,
+        value_font_size: f.get("value_font_size")?,
+        background_color: f.get("background_color")?,
+        label_color: f.get("label_color")?,
+        value_color: f.get("value_color")?,
+        radius: f.get("radius")?,
+        thickness: f.get("thickness")?,
+        start_angle_degrees: f.get("start_angle_degrees")?,
+        label_offset_y: f.get("label_offset_y")?,
+        value_offset_y: f.get("value_offset_y")?,
+        temperature_zone_types: f.get("temperature_zone_types")?,
+        cpu: ring(f.table("cpu")?)?,
+        temperature: ring(f.table("temperature")?)?,
+        ram: ring(f.table("ram")?)?,
+        font_file: PathBuf::new(),
+        background_rgba: [0; 4],
+        label_rgba: [0; 4],
+        value_rgba: [0; 4],
+    };
+    f.finish()?;
+    Ok(rings)
+}
+
+fn ring(mut f: Fields) -> Result<Ring, String> {
+    let ring = Ring {
+        center_x: f.get("center_x")?,
+        center_y: f.get("center_y")?,
+        label: f.get("label")?,
+        unit: f.get("unit")?,
+        max_value: f.get("max_value")?,
+        foreground_color: f.get("foreground_color")?,
+        foreground_rgba: [0; 4],
+    };
+    f.finish()?;
+    Ok(ring)
+}
+
+/// One TOML table being decoded. Each key is taken once; anything left over
+/// when `finish` runs is an unknown (probably misspelled) setting.
+struct Fields {
+    name: String,
+    entries: Vec<(String, Value)>,
+}
+
+impl Fields {
+    fn new(name: &str, table: Table) -> Self {
+        Self {
+            name: name.to_owned(),
+            entries: table.entries,
+        }
+    }
+
+    fn take(&mut self, key: &str) -> Option<Value> {
+        let index = self.entries.iter().position(|(name, _)| name == key)?;
+        Some(self.entries.swap_remove(index).1)
+    }
+
+    fn optional<T: FromValue>(&mut self, key: &str) -> Result<Option<T>, String> {
+        self.take(key)
+            .map(|value| {
+                T::from_value(value)
+                    .map_err(|expected| format!("[{}] {key}: expected {expected}", self.name))
+            })
+            .transpose()
+    }
+
+    fn get<T: FromValue>(&mut self, key: &str) -> Result<T, String> {
+        match self.optional(key)? {
+            Some(value) => Ok(value),
+            None => {
+                let mut message = format!("[{}] is missing `{key}`", self.name);
+                if let Some((typo, _)) = self
+                    .entries
+                    .iter()
+                    .find(|(name, _)| edit_distance(name, key) <= 2)
+                {
+                    message.push_str(&format!(" (found `{typo}`; misspelled?)"));
+                }
+                Err(message)
+            }
+        }
+    }
+
+    fn optional_table(&mut self, key: &str) -> Result<Option<Fields>, String> {
+        let name = if self.name == "top level" {
+            key.to_owned()
+        } else {
+            format!("{}.{key}", self.name)
+        };
+        match self.take(key) {
+            None => Ok(None),
+            Some(Value::Table(table)) => Ok(Some(Fields::new(&name, table))),
+            Some(other) => Err(format!("{name} must be a table, not {}", other.kind())),
+        }
+    }
+
+    fn table(&mut self, key: &str) -> Result<Fields, String> {
+        self.optional_table(key)?
+            .ok_or_else(|| format!("missing [{}{key}] section", self.prefix()))
+    }
+
+    fn prefix(&self) -> String {
+        if self.name == "top level" {
+            String::new()
+        } else {
+            format!("{}.", self.name)
+        }
+    }
+
+    fn finish(self) -> Result<(), String> {
+        match self.entries.first() {
+            None => Ok(()),
+            Some((key, _)) => Err(format!("unknown setting `{key}` in {}", self.where_())),
+        }
+    }
+
+    fn where_(&self) -> String {
+        if self.name == "top level" {
+            "the top level".to_owned()
+        } else {
+            format!("[{}]", self.name)
+        }
+    }
+}
+
+/// Levenshtein distance; settings names are short, so this is cheap.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (i, a) in left.chars().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, &b) in right.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a != b);
+            current.push(substitution.min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[right.len()]
+}
+
+trait FromValue: Sized {
+    fn from_value(value: Value) -> Result<Self, &'static str>;
+}
+
+impl FromValue for String {
+    fn from_value(value: Value) -> Result<Self, &'static str> {
+        match value {
+            Value::Str(text) => Ok(text),
+            _ => Err("text in quotes"),
+        }
+    }
+}
+
+impl FromValue for f32 {
+    fn from_value(value: Value) -> Result<Self, &'static str> {
+        // Like serde, a whole number is accepted where a decimal is expected.
+        match value {
+            Value::Float(number) => Ok(number as f32),
+            Value::Int(number) => Ok(number as f32),
+            _ => Err("a number"),
+        }
+    }
+}
+
+macro_rules! integer_from_value {
+    ($($kind:ty),*) => {$(
+        impl FromValue for $kind {
+            fn from_value(value: Value) -> Result<Self, &'static str> {
+                match value {
+                    Value::Int(number) => {
+                        <$kind>::try_from(number).map_err(|_| "an integer in range")
+                    }
+                    _ => Err("an integer"),
+                }
+            }
+        }
+    )*};
+}
+integer_from_value!(u8, u16, i16, i32, u64);
+
+impl<T: FromValue> FromValue for Vec<T> {
+    fn from_value(value: Value) -> Result<Self, &'static str> {
+        match value {
+            Value::Array(items) => items.into_iter().map(T::from_value).collect(),
+            _ => Err("an array"),
+        }
+    }
+}
+
+impl<T: FromValue> FromValue for [T; 7] {
+    fn from_value(value: Value) -> Result<Self, &'static str> {
+        Vec::<T>::from_value(value)?
+            .try_into()
+            .map_err(|_| "an array of exactly 7 items")
+    }
+}
+
 fn validate_window(window: &Window, name: &str) -> AppResult<()> {
     if !(64..=2048).contains(&window.width) || !(64..=2048).contains(&window.height) {
         return Err(format!("{name} width and height must be 64..=2048").into());
@@ -384,7 +687,7 @@ fn check_file(path: &Path, field: &str) -> AppResult<()> {
     Ok(())
 }
 
-fn parse_color(value: &str, field: &str) -> AppResult<[u8; 4]> {
+pub(crate) fn parse_color(value: &str, field: &str) -> AppResult<[u8; 4]> {
     let hex = value
         .strip_prefix('#')
         .ok_or_else(|| format!("{field} must start with #"))?;
@@ -398,4 +701,79 @@ fn parse_color(value: &str, field: &str) -> AppResult<[u8; 4]> {
         component(4)?,
         if hex.len() == 8 { component(6)? } else { 255 },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEFAULT: &str = include_str!("../config/default.toml");
+
+    fn parse(source: &str) -> Result<Settings, String> {
+        Settings::parse(source)
+    }
+
+    fn rejected(source: &str) -> String {
+        match Settings::parse(source) {
+            Ok(_) => panic!("configuration was accepted"),
+            Err(error) => error,
+        }
+    }
+
+    #[test]
+    fn shipped_configurations_decode_and_validate() {
+        for source in [DEFAULT, include_str!("../config/v0.1.toml")] {
+            let settings = parse(source).unwrap();
+            settings.validate().unwrap();
+        }
+        let settings = parse(DEFAULT).unwrap();
+        assert!(settings.clock.format == TimeFormat::H24);
+        assert_eq!(settings.weekday.as_ref().unwrap().center_x[6], 475);
+        assert_eq!(settings.rings.as_ref().unwrap().temperature.unit, "°C");
+        assert_eq!(settings.theme.as_ref().unwrap().preset, "default");
+        assert!(matches!(settings.window.anchor, Anchor::Center));
+        let legacy = parse(include_str!("../config/v0.1.toml")).unwrap();
+        assert!(legacy.weekday.is_none() && legacy.rings.is_none() && legacy.theme.is_none());
+    }
+
+    #[test]
+    fn unknown_or_misspelled_settings_are_rejected() {
+        let typo = DEFAULT.replace("font_size = 135.0", "font_sise = 135.0");
+        let message = rejected(&typo);
+        assert!(
+            message.contains("font_sise") && message.contains("[clock]"),
+            "{message}"
+        );
+        assert!(parse(&format!("{DEFAULT}\n[extra]\nx = 1\n")).is_err());
+        let nested = DEFAULT.replace(
+            "max_value = 100.0\nforeground_color = \"#FF6464\"",
+            "max_value = 100.0\nforeground_color = \"#FF6464\"\ncolour = \"#FFF\"",
+        );
+        assert!(rejected(&nested).contains("rings.cpu"));
+    }
+
+    #[test]
+    fn missing_and_mistyped_values_name_the_setting() {
+        let missing = DEFAULT.replace("center_y = 270\n", "");
+        assert!(rejected(&missing).contains("missing `center_y`"));
+        let text = DEFAULT.replace(
+            "offset_x = 0\noffset_y = 0",
+            "offset_x = \"0\"\noffset_y = 0",
+        );
+        assert!(rejected(&text).contains("[window] offset_x"));
+        let range = DEFAULT.replace("width = 620", "width = 70000");
+        assert!(rejected(&range).contains("in range"));
+        let format = DEFAULT.replace("format = \"24h\"", "format = \"25h\"");
+        assert!(parse(&format).is_err());
+        let anchor = DEFAULT.replace("anchor = \"center\"", "anchor = \"middle\"");
+        assert!(rejected(&anchor).contains("anchor"));
+    }
+
+    #[test]
+    fn whole_numbers_are_accepted_for_decimal_settings() {
+        let source = DEFAULT.replace("font_size = 135.0", "font_size = 135");
+        assert_eq!(parse(&source).unwrap().clock.font_size, 135.0);
+        let no_format = DEFAULT.replace("format = \"24h\" # 24h or 12h (12h shows AM/PM)\n", "");
+        assert!(parse(&no_format).unwrap().clock.format == TimeFormat::H24);
+    }
 }
