@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Fix forced logouts after login: when the v0.1.3 widget was the first X11 app after login, its connection started Xwayland on demand and Xwayland sometimes crashed while starting, which ended the GNOME session (9 times in a week, always within 2 seconds of zDesk starting; never when Xwayland was already running).
+- `login-guard.sh wait-ready` now also waits until the user's Xwayland process has been running for at least 10 seconds (`ZDESK_XWAYLAND_MIN_AGE`). It checks the process, never the X socket, so zDesk can no longer be what wakes Xwayland. If Xwayland does not start within 90 seconds the start is skipped instead of forced.
+
 ## 0.1.3
 
 ### Faster, safer autostart

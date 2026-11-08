@@ -291,7 +291,7 @@ checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
 
 [[package]]
 name = "zdesk"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libc",
  "tiny-skia",

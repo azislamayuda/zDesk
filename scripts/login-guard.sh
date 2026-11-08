@@ -22,6 +22,10 @@ ready_timeout="${ZDESK_READY_TIMEOUT:-90}"
 fallback_delay="${ZDESK_FALLBACK_DELAY:-30}"
 # Extra time after GNOME reports "running", only when the guard had to wait.
 settle_delay="${ZDESK_SETTLE_DELAY:-3}"
+# Xwayland must already be up this long. zDesk must never be the client that
+# wakes on-demand Xwayland: v0.1.3 did so right after login and Xwayland
+# crashed during startup, which ended the whole GNOME session.
+xwayland_min_age="${ZDESK_XWAYLAND_MIN_AGE:-10}"
 
 log() {
   printf 'zdesk login guard: %s\n' "$*" >&2
@@ -53,6 +57,14 @@ display_ready() {
     esac
   done < <(systemctl --user show-environment 2> /dev/null || true)
   [[ -n "$display" && -n "$wayland" && -n "$xauth" && -r "$xauth" ]]
+}
+
+# Seconds since this user's Xwayland started; fails if it is not running.
+# Checking the process never connects to the X socket, so it cannot wake it.
+xwayland_age() {
+  local pid
+  pid=$(pgrep -o -u "$UID" -x Xwayland) || return 1
+  ps -o etimes= -p "$pid" | tr -d ' '
 }
 
 # Prints: running | starting | absent
@@ -92,7 +104,11 @@ case "${1:-}" in
       if display_ready; then
         state=$(gnome_session_state)
         if [[ "$state" == running ]]; then
-          break
+          age=$(xwayland_age) || age=-1
+          if ((age >= xwayland_min_age)); then
+            break
+          fi
+          state="running, Xwayland $([[ $age -lt 0 ]] && echo 'not started' || echo "up ${age}s")"
         fi
         if [[ "$state" == absent ]] && ((elapsed >= fallback_delay)); then
           break
@@ -108,7 +124,7 @@ case "${1:-}" in
     if [[ "$state" == absent ]]; then
       log "GNOME session manager not found; continuing after the ${fallback_delay}s fallback delay"
     elif ((waited)); then
-      log "GNOME session ready after $((SECONDS - start))s; starting in ${settle_delay}s"
+      log "GNOME session and Xwayland ready after $((SECONDS - start))s; starting in ${settle_delay}s"
       sleep "$settle_delay"
     fi
     ;;

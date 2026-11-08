@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "zdesk-settings"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libadwaita",
  "toml_edit",

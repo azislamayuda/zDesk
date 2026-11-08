@@ -137,11 +137,11 @@ For the precise theme mapping and safe draft workflow see `docs/v0.1.3-CUSTOMIZA
 
 > **Important:** An earlier iteration of this project was associated with a GNOME/XWayland login-loop incident. Delayed startup and the guard reduce the risk of repeated automatic launches, but **cannot guarantee that the compositor will never fail**.
 
-The installed `zdesk.service` does not restart automatically (`Restart=no`). Since v0.1.3 the startup sequence is:
+The installed `zdesk.service` does not restart automatically (`Restart=no`). Since v0.1.4 the startup sequence is:
 
 1. `zdesk.timer` fires 2 seconds after the graphical session starts.
 2. `login-guard.sh check` skips the start if an earlier attempt did not finish cleanly.
-3. `login-guard.sh wait-ready` waits until GNOME reports that the session is running (`org.gnome.SessionManager.IsSessionRunning`) and `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` are available, then waits 3 more seconds. Without GNOME's session manager it falls back to the old 30-second delay. If GNOME is not ready within 90 seconds, the start is skipped.
+3. `login-guard.sh wait-ready` waits until GNOME reports that the session is running (`org.gnome.SessionManager.IsSessionRunning`) and `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` are available, **and** your Xwayland process has already been running for 10 seconds, then waits 3 more seconds. zDesk never starts Xwayland itself: on GNOME Wayland, the first X11 client starts Xwayland on demand, and in v0.1.3 Xwayland sometimes crashed during that start, which ended the whole session. Without GNOME's session manager it falls back to the old 30-second delay. If GNOME or Xwayland is not ready within 90 seconds, the start is skipped.
 4. `login-guard.sh arm` writes the recovery marker; the widget then waits for GNOME's window manager on XWayland before showing any window, and clears the marker after 60 seconds of stable running.
 
 Earlier versions used a fixed 30-second delay because starting an X11 client while GNOME was still starting could hang the login. The readiness check targets that cause directly instead of guessing a time. The waits can be tuned with a drop-in (`systemctl --user edit zdesk.service`), for example:
@@ -149,6 +149,7 @@ Earlier versions used a fixed 30-second delay because starting an X11 client whi
 ```ini
 [Service]
 Environment=ZDESK_SETTLE_DELAY=10
+Environment=ZDESK_XWAYLAND_MIN_AGE=20
 Environment=ZDESK_READY_TIMEOUT=120
 ```
 

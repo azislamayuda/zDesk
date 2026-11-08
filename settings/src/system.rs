@@ -383,9 +383,9 @@ impl System {
         let startup = adw::PreferencesGroup::new();
         startup.set_title("Startup &amp; Service");
         startup.set_description(Some(
-            "zDesk starts once GNOME reports that the login has finished (usually a few \
-             seconds), not after a fixed 30-second delay. The recovery guard skips autostart \
-             if an earlier start did not finish cleanly.",
+            "zDesk starts after GNOME has finished logging in and Xwayland has been running \
+             for a few seconds; it never starts Xwayland itself. The recovery guard skips \
+             autostart if an earlier start did not finish cleanly.",
         ));
         let autostart = adw::SwitchRow::new();
         autostart.set_use_markup(false);
