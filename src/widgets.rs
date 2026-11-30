@@ -8,7 +8,7 @@ use crate::AppResult;
 use std::fmt::Write;
 
 /// Fixed clock font size, decided once at startup. The 24-hour clock keeps
-/// its configured size (as in v0.1.2). The 12-hour text is wider, so the
+/// its configured size. The 12-hour text is wider, so the
 /// widest possible time is measured and the size shrunk to fit the window;
 /// recomputing it every minute would cache a new set of large glyphs.
 pub fn clock_font_size(font: &LiteFont, settings: &Settings) -> AppResult<f32> {
@@ -376,8 +376,8 @@ fn ring_display(value: Option<f32>, unit: &str) -> String {
 }
 
 /// Arc length as a fraction, rounded to 1/1000 of a turn (a quarter of a
-/// pixel on the default ring). Smaller sensor jitter is not visible, so it no
-/// longer forces a repaint and upload.
+/// pixel on the default ring). Smaller sensor jitter is not visible, so it
+/// does not force a repaint and upload.
 fn ring_fraction(value: Option<f32>, max_value: f32) -> f32 {
     value.map_or(0.0, |value| {
         ((value / max_value).clamp(0.0, 1.0) * 1000.0).round() / 1000.0

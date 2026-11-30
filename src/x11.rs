@@ -11,6 +11,7 @@ use crate::AppResult;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
+use x11rb::errors::{ConnectionError, ReplyError, ReplyOrIdError};
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, NotifyMask};
 use x11rb::protocol::render::{ConnectionExt as RenderConnectionExt, PictType};
 use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
@@ -64,8 +65,11 @@ impl Display {
         let (conn, screen_number) = x11rb::connect(None)
             .map_err(|error| format!("cannot connect to XWayland via DISPLAY: {error}"))?;
         let setup = conn.setup();
-        let screen = &setup.roots[screen_number];
-        let root = screen.root;
+        let root = setup
+            .roots
+            .get(screen_number)
+            .ok_or("X11 screen number is not present in the server setup")?
+            .root;
         let format = setup
             .pixmap_formats
             .iter()
@@ -366,6 +370,7 @@ struct App<'a> {
     fallback_retries: u32,
     settle_at: Option<Instant>,
     settle_error_reported: bool,
+    sensor_error_reported: bool,
     x_errors: u32,
 }
 
@@ -413,11 +418,37 @@ pub fn run(
         fallback_retries: FALLBACK_RETRIES,
         settle_at: Some(Instant::now() + STABLE_AFTER),
         settle_error_reported: false,
+        sensor_error_reported: false,
         x_errors: 0,
     };
     let layout = app.display.monitors.query(&app.display.conn)?;
     app.reconcile(layout)?;
-    app.event_loop()
+    let result = app.event_loop();
+    exit_result(result, app.settle_at.is_none())
+}
+
+/// A lost X connection after the stable period means the session ended, so
+/// exit cleanly. Earlier it stays a failure and the login guard keeps its marker.
+fn exit_result(result: AppResult<()>, stable: bool) -> AppResult<()> {
+    match result {
+        Err(error) if stable && connection_lost(error.as_ref()) => {
+            eprintln!("zdesk: X connection closed ({error}); session ended, exiting");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn connection_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<ConnectionError>()
+        || matches!(
+            error.downcast_ref::<ReplyError>(),
+            Some(ReplyError::ConnectionError(_))
+        )
+        || matches!(
+            error.downcast_ref::<ReplyOrIdError>(),
+            Some(ReplyOrIdError::ConnectionError(_))
+        )
 }
 
 impl App<'_> {
@@ -583,7 +614,22 @@ impl App<'_> {
         if now < due {
             return Ok(());
         }
-        let readings = sampler.sample()?;
+        // Keep a steady cadence, but never try to catch up missed samples.
+        let next = due + interval;
+        self.next_ring = Some(if next > now { next } else { now + interval });
+        let readings = match sampler.sample() {
+            Ok(readings) => {
+                self.sensor_error_reported = false;
+                readings
+            }
+            Err(error) => {
+                if !self.sensor_error_reported {
+                    eprintln!("zdesk: sensor read failed ({error}); keeping the last values");
+                    self.sensor_error_reported = true;
+                }
+                return Ok(());
+            }
+        };
         let changed = match self.ring_scene.as_mut() {
             Some(scene) => self.fonts.update_rings(self.settings, scene, &readings)?,
             None => false,
@@ -597,9 +643,6 @@ impl App<'_> {
                 window.dirty = true;
             }
         }
-        // Keep a steady cadence, but never try to catch up missed samples.
-        let next = due + interval;
-        self.next_ring = Some(if next > now { next } else { now + interval });
         Ok(())
     }
 
@@ -678,7 +721,11 @@ impl App<'_> {
                 return Err(error.into());
             }
         } else if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err("XWayland connection closed".into());
+            let closed = std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "XWayland connection closed",
+            );
+            return Err(ConnectionError::IoError(closed).into());
         }
         Ok(())
     }
@@ -706,7 +753,7 @@ where
         paint(strip, y as u32);
         // Premultiplied RGBA to little-endian ARGB32 (BGRA bytes).
         let bytes = &mut strip.data_mut()[..rows * stride];
-        for pixel in bytes.chunks_exact_mut(4) {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
         // No round trip per strip: an error arrives later as an event.
@@ -728,7 +775,11 @@ where
 }
 
 fn find_argb_visual(conn: &RustConnection, screen_number: usize) -> AppResult<u32> {
-    let screen = &conn.setup().roots[screen_number];
+    let screen = conn
+        .setup()
+        .roots
+        .get(screen_number)
+        .ok_or("X11 screen number is not present in the server setup")?;
     let formats = conn.render_query_pict_formats()?.reply()?;
     let pict_screen = formats
         .screens
@@ -836,6 +887,19 @@ mod tests {
         };
         assert_eq!(position(&rings, primary), (750, 935));
         assert_eq!(position(&rings, hdmi), (2670, 935));
+    }
+
+    #[test]
+    fn lost_connection_exits_cleanly_only_after_the_stable_period() {
+        let lost = || -> AppResult<()> { Err(ConnectionError::UnknownError.into()) };
+        let lost_reply =
+            || -> AppResult<()> { Err(ReplyError::from(ConnectionError::UnknownError).into()) };
+        let other = || -> AppResult<()> { Err("monitor layout could not be applied".into()) };
+        assert!(exit_result(lost(), true).is_ok());
+        assert!(exit_result(lost_reply(), true).is_ok());
+        assert!(exit_result(lost(), false).is_err());
+        assert!(exit_result(other(), true).is_err());
+        assert!(exit_result(Ok(()), false).is_ok());
     }
 
     #[test]

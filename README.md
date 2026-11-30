@@ -143,6 +143,7 @@ The installed `zdesk.service` does not restart automatically (`Restart=no`). Sin
 2. `login-guard.sh check` skips the start if an earlier attempt did not finish cleanly.
 3. `login-guard.sh wait-ready` waits until GNOME reports that the session is running (`org.gnome.SessionManager.IsSessionRunning`) and `DISPLAY`, `WAYLAND_DISPLAY` and `XAUTHORITY` are available, **and** your Xwayland process has already been running for 10 seconds, then waits 3 more seconds. zDesk never starts Xwayland itself: on GNOME Wayland, the first X11 client starts Xwayland on demand, and in v0.1.3 Xwayland sometimes crashed during that start, which ended the whole session. Without GNOME's session manager it falls back to the old 30-second delay. If GNOME or Xwayland is not ready within 90 seconds, the start is skipped.
 4. `login-guard.sh arm` writes the recovery marker; the widget then waits for GNOME's window manager on XWayland before showing any window, and clears the marker after 60 seconds of stable running.
+5. If the X connection closes after those 60 seconds (logout, or Xwayland stopped), zDesk logs `X connection closed ... session ended` and exits cleanly. If it closes earlier, zDesk exits with an error and the guard keeps the marker, so the next autostart is skipped until you press **Reset**.
 
 Earlier versions used a fixed 30-second delay because starting an X11 client while GNOME was still starting could hang the login. The readiness check targets that cause directly instead of guessing a time. The waits can be tuned with a drop-in (`systemctl --user edit zdesk.service`), for example:
 
@@ -246,6 +247,7 @@ After pushing a version change in both Cargo manifests to `main` using GitHub De
 | Window placement differs | Inspect `xrandr --listmonitors`; GNOME/Mutter ultimately controls XWayland window placement. |
 | Settings changes are not visible | Check whether the service is active, then use **Save & Apply** or restart it manually. |
 | Startup guard skips launch | Review the journal; reset the guard only after GNOME is stable (Settings → Recovery guard → Reset). |
+| Log shows `sensor read failed` | A `/proc` read failed once; the rings keep their last values and the message is not repeated until a read succeeds again. |
 | Autostart skipped: "desktop not ready" | GNOME did not report a running session within 90 s; check `journalctl --user -b -u zdesk.service` and raise `ZDESK_READY_TIMEOUT` if your login is slow. |
 
 ## Repository layout

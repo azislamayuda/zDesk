@@ -242,7 +242,7 @@ impl Snapshot {
                 }
                 text
             }
-            "activating" => "Starting — waiting until the GNOME session is ready".into(),
+            "activating" => "Starting: waiting until the GNOME session is ready".into(),
             "deactivating" => "Stopping…".into(),
             _ => match self.service.get("Result") {
                 "success" | "" => "Stopped".into(),
@@ -307,7 +307,7 @@ impl Snapshot {
                     format!("zDesk {settings} (widget and Settings)")
                 } else {
                     format!(
-                        "Widget {widget} · Settings {settings} — versions differ; \
+                        "Widget {widget} · Settings {settings}: versions differ; \
                          reinstall both with the install scripts"
                     )
                 }
@@ -610,9 +610,9 @@ impl System {
         self.autostart.set_subtitle(if !installed {
             "zDesk's user units are not installed."
         } else if snapshot.autostart() {
-            "On — starts a few seconds after login, once GNOME is ready."
+            "On: starts a few seconds after login, once GNOME is ready."
         } else {
-            "Off — start zDesk here or turn this on for the next login."
+            "Off: start zDesk here or turn this on for the next login."
         });
         self.autostart.set_sensitive(installed);
 

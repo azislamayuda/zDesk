@@ -10,7 +10,7 @@ pub struct Settings {
     pub greeting: Option<Greeting>,
     pub rings_window: Option<Window>,
     pub rings: Option<Rings>,
-    // Optional: existing v0.1.2 configuration files remain unchanged.
+    // Optional, so configuration files without [theme] stay valid.
     pub theme: Option<crate::theme::Theme>,
     pub font_path: PathBuf,
     pub config_path: PathBuf,
@@ -194,8 +194,7 @@ impl Settings {
         Ok(settings)
     }
 
-    /// Decode the TOML document. Unknown keys are rejected, as with the
-    /// previous serde `deny_unknown_fields` configuration.
+    /// Decode the TOML document. Unknown keys are rejected.
     fn parse(source: &str) -> Result<Self, String> {
         let mut root = Fields::new("top level", toml_lite::parse(source)?);
         let settings = Self {

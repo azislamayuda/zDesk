@@ -1,15 +1,14 @@
 //! Small glyph rasterizer for the labels and values outside the large clock.
 //!
-//! `ttf-parser` reads the font straight from a read-only memory map, so the
-//! font file stays in the shared page cache instead of being copied into the
-//! widget's private heap. Only glyphs actually used by a widget are outlined
-//! and cached as small alpha masks.
+//! The font file is copied into memory once: a memory map would crash the
+//! widget with SIGBUS if the file were overwritten in place while running.
+//! Only glyphs actually used by a widget are outlined and cached as small
+//! alpha masks.
 
 use crate::raster::{blend, Canvas, Rasterizer};
 use crate::AppResult;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::rc::Rc;
 use ttf_parser::{Face, GlyphId, OutlineBuilder};
@@ -29,56 +28,9 @@ struct PlacedGlyph {
     y: i32,
 }
 
-/// Read-only, private mapping of a font file.
-struct FontMap {
-    pointer: *mut libc::c_void,
-    length: usize,
-}
-
-impl FontMap {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::File::open(path)?;
-        let length = usize::try_from(file.metadata()?.len())
-            .map_err(|_| std::io::Error::other("font file is too large"))?;
-        if length == 0 {
-            return Err(std::io::Error::other("font file is empty"));
-        }
-        // SAFETY: a fresh read-only private mapping of an open file. The
-        // descriptor may be closed afterwards; the mapping stays valid.
-        let pointer = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                length,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if pointer == libc::MAP_FAILED {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self { pointer, length })
-    }
-
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: the mapping is valid and read-only for the lifetime of self.
-        unsafe { std::slice::from_raw_parts(self.pointer.cast::<u8>(), self.length) }
-    }
-}
-
-impl Drop for FontMap {
-    fn drop(&mut self) {
-        // SAFETY: pointer/length come from a successful mmap call.
-        unsafe {
-            libc::munmap(self.pointer, self.length);
-        }
-    }
-}
-
 /// Owns one font file and lazily caches glyph masks for each requested size.
 pub struct LiteFont {
-    map: FontMap,
+    data: Vec<u8>,
     cache: RefCell<HashMap<(char, u32), Rc<GlyphMask>>>,
 }
 
@@ -94,18 +46,21 @@ pub struct PreparedText {
 
 impl LiteFont {
     pub fn load(path: &Path) -> AppResult<Self> {
-        let map = FontMap::open(path)
+        let data = std::fs::read(path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        Face::parse(map.bytes(), 0)
+        if data.is_empty() {
+            return Err(format!("cannot read {}: font file is empty", path.display()).into());
+        }
+        Face::parse(&data, 0)
             .map_err(|error| format!("cannot parse {}: {error:?}", path.display()))?;
         Ok(Self {
-            map,
+            data,
             cache: RefCell::new(HashMap::new()),
         })
     }
 
     fn face(&self) -> AppResult<Face<'_>> {
-        Face::parse(self.map.bytes(), 0)
+        Face::parse(&self.data, 0)
             .map_err(|error| format!("cannot parse widget font: {error:?}").into())
     }
 
@@ -245,7 +200,7 @@ impl PreparedText {
                 // start_x skips any columns left of the strip, so this is >= 0.
                 let first =
                     ((glyph_y + y as i64) * strip_width + glyph_x + start_x as i64) as usize;
-                let targets = pixels[first * 4..].chunks_exact_mut(4);
+                let targets = pixels[first * 4..].as_chunks_mut::<4>().0.iter_mut();
                 for (pixel, &coverage) in targets.zip(row) {
                     let alpha = (u32::from(coverage) * u32::from(self.color[3]) + 127) / 255;
                     blend(pixel, self.color, alpha);
@@ -383,7 +338,12 @@ mod tests {
         let mut joined = first.data().to_vec();
         joined.extend_from_slice(second.data());
         assert_eq!(full.data(), joined);
-        assert!(full.data().chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(full
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] > 0));
     }
 
     #[test]
@@ -402,7 +362,12 @@ mod tests {
         }
         let mut first = Canvas::new(40, 8);
         text.draw_strip(&mut first, 0);
-        assert!(first.data().chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(first
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] > 0));
     }
 
     #[test]
@@ -487,7 +452,9 @@ mod tests {
         );
         pixmap
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| pixel[3])
             .collect()
     }

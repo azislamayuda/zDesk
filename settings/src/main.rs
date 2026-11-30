@@ -42,7 +42,9 @@ impl Field {
             Editor::Integer(row) => FieldValue::Integer(row.value().round() as i64),
             Editor::Text(row) => FieldValue::Text(row.text().to_string()),
             Editor::Choice(row, values) => {
-                FieldValue::Text(values[row.selected() as usize].to_owned())
+                // GTK reports u32::MAX when nothing is selected.
+                let value = values.get(row.selected() as usize).unwrap_or(&values[0]);
+                FieldValue::Text((*value).to_owned())
             }
         }
     }
@@ -673,7 +675,7 @@ fn show_open_error(app: &adw::Application, error: &str) {
     text.set_margin_end(32);
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("zDesk — Settings")
+        .title("zDesk Settings")
         .default_width(480)
         .default_height(220)
         .content(&text)

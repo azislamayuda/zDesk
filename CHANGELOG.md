@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.5
+
+### Stability
+- When the X connection closes after the 60-second stable period (logout, or Xwayland stopped), zDesk logs the reason and exits with success instead of failing. During the first 60 seconds it still exits with an error, so the login guard keeps its recovery marker and the next autostart stays paused.
+- Fonts are read into memory instead of memory-mapped. Overwriting a font file in place while zDesk runs (for example with `cp` or a file manager) could crash the widget with SIGBUS. This removes three `unsafe` blocks; the font files now count toward the widget's private memory (about 0.6 MiB for the four fonts tested).
+- A failed `/proc/stat` or `/proc/meminfo` read no longer stops the widget. The rings keep their last values, and the error is logged once until a read succeeds again.
+- Replaced the panic-capable calls found in the audit: the configuration reader returns errors instead of `expect()`, the X11 screen is looked up with a bounds check, and the Settings drop-downs handle GTK's "nothing selected" position.
+
+### Dependencies
+- Widget: `libc` 0.2.191 and `rustix` 1.1.6 (fixes RUSTSEC-2026-0486; zDesk does not use the affected xattr functions). `ttf-parser` is flagged as unmaintained (RUSTSEC-2026-0192) with no fixed release; it stays, because it only reads local font files and every replacement is larger.
+- Settings: `toml_edit` 0.25.21 and gtk-rs 0.22.11 patch releases.
+- The `toml` and `tiny-skia` dev-dependencies are unchanged; they are only used by tests to check zDesk's own TOML reader and rasterizer.
+
+### Cleanup
+- Code uses `as_chunks` (Rust 1.88 or newer) for pixel loops, as Rust 1.100's clippy recommends.
+- Settings text uses colons instead of em dashes; the error window is titled "zDesk Settings".
+- Startup path unchanged: `zdesk.service`, `zdesk.timer`, `login-guard.sh` and the startup guard code were not modified.
+
 ## 0.1.4
 
 - Fix forced logouts after login: when the v0.1.3 widget was the first X11 app after login, its connection started Xwayland on demand and Xwayland sometimes crashed while starting, which ended the GNOME session (9 times in a week, always within 2 seconds of zDesk starting; never when Xwayland was already running).

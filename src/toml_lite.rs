@@ -188,7 +188,7 @@ impl Parser<'_> {
         }
         self.skip_spaces();
         let value = self.value()?;
-        let (last, parents) = path.split_last().expect("key path is never empty");
+        let (last, parents) = path.split_last().ok_or("expected a key")?;
         let target = descend(table, parents)?;
         if target.get(last).is_some() {
             return Err(format!("key '{last}' is defined twice"));
@@ -384,7 +384,7 @@ impl Parser<'_> {
                     self.pos += 1;
                     self.escape(&mut out)?;
                 }
-                Some(_) => self.copy_char(&mut out),
+                Some(_) => self.copy_char(&mut out)?,
             }
         }
     }
@@ -426,7 +426,7 @@ impl Parser<'_> {
                     self.bump();
                     out.push('\n');
                 }
-                Some(_) => self.copy_char(&mut out),
+                Some(_) => self.copy_char(&mut out)?,
             }
         }
     }
@@ -477,13 +477,14 @@ impl Parser<'_> {
     }
 
     /// Copies one complete UTF-8 character; the source is a valid `str`.
-    fn copy_char(&mut self, out: &mut String) {
+    fn copy_char(&mut self, out: &mut String) -> Step<()> {
         let character = self.source[self.pos..]
             .chars()
             .next()
-            .expect("caller checked a byte is available");
+            .ok_or("unterminated string")?;
         self.pos += character.len_utf8();
         out.push(character);
+        Ok(())
     }
 
     fn escape(&mut self, out: &mut String) -> Step<()> {
