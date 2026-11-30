@@ -17,6 +17,7 @@
 - Code uses `as_chunks` (Rust 1.88 or newer) for pixel loops, as Rust 1.100's clippy recommends.
 - Settings text uses colons instead of em dashes; the error window is titled "zDesk Settings".
 - Startup path unchanged: `zdesk.service`, `zdesk.timer`, `login-guard.sh` and the startup guard code were not modified.
+- README rewritten for v0.1.5: step-by-step install with expected output, font setup, upgrade and rollback (to v0.1.4, never v0.1.3), how startup works and all four `ZDESK_*` tunables, Settings sections as they appear, configuration example, troubleshooting table, and uninstall.
 
 ## 0.1.4
 
