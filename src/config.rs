@@ -93,6 +93,7 @@ pub struct Greeting {
 }
 
 pub struct Rings {
+    pub enabled: bool,
     pub refresh_ms: u64,
     pub font_path: String,
     pub label_font_size: f32,
@@ -145,6 +146,12 @@ impl Settings {
         let mut settings =
             Self::parse(&source).map_err(|error| format!("invalid {}: {error}", path.display()))?;
         settings.validate()?;
+        // Hidden rings keep their settings in the file but load no sensor,
+        // font or window.
+        if settings.rings.as_ref().is_some_and(|rings| !rings.enabled) {
+            settings.rings = None;
+            settings.rings_window = None;
+        }
 
         settings.font_path = expand_home(&home, &settings.clock.font_path, "clock font_path")?;
         settings.rgba = parse_color(&settings.clock.color, "clock color")?;
@@ -447,6 +454,8 @@ fn greeting(mut f: Fields) -> Result<Greeting, String> {
 
 fn rings(mut f: Fields) -> Result<Rings, String> {
     let rings = Rings {
+        // Absent in configs older than 0.1.6, which always showed the rings.
+        enabled: f.optional("enabled")?.unwrap_or(true),
         refresh_ms: f.get("refresh_ms")?,
         font_path: f.get("font_path")?,
         label_font_size: f.get("label_font_size")?,
@@ -598,6 +607,15 @@ impl FromValue for String {
         match value {
             Value::Str(text) => Ok(text),
             _ => Err("text in quotes"),
+        }
+    }
+}
+
+impl FromValue for bool {
+    fn from_value(value: Value) -> Result<Self, &'static str> {
+        match value {
+            Value::Bool(flag) => Ok(flag),
+            _ => Err("true or false"),
         }
     }
 }
@@ -766,6 +784,23 @@ mod tests {
         assert!(parse(&format).is_err());
         let anchor = DEFAULT.replace("anchor = \"center\"", "anchor = \"middle\"");
         assert!(rejected(&anchor).contains("anchor"));
+    }
+
+    #[test]
+    fn rings_enabled_is_optional_and_must_be_true_or_false() {
+        assert!(parse(DEFAULT).unwrap().rings.unwrap().enabled);
+        for (value, enabled) in [("true", true), ("false", false)] {
+            let source = DEFAULT.replace("[rings]\n", &format!("[rings]\nenabled = {value}\n"));
+            let settings = parse(&source).unwrap();
+            settings.validate().unwrap();
+            assert_eq!(settings.rings.unwrap().enabled, enabled);
+        }
+        let text = DEFAULT.replace("[rings]\n", "[rings]\nenabled = \"no\"\n");
+        let message = rejected(&text);
+        assert!(
+            message.contains("[rings] enabled: expected true or false"),
+            "{message}"
+        );
     }
 
     #[test]

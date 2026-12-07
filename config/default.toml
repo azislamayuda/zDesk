@@ -63,6 +63,8 @@ offset_x = 0
 offset_y = -30
 
 [rings]
+# enabled = false hides the rings and stops the sensor reads; zDesk 0.1.5
+# and older reject this key.
 refresh_ms = 2000
 font_path = "~/.local/share/fonts/Roboto/static/Roboto-Regular.ttf"
 label_font_size = 11.0

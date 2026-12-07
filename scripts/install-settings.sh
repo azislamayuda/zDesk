@@ -22,11 +22,17 @@ widget="$HOME/.local/bin/zdesk"
 settings="$HOME/.local/bin/zdesk-settings"
 launcher="$HOME/.local/share/applications/id.lamayuda.zDesk.Settings.desktop"
 legacy_launcher="$HOME/.local/share/applications/zdesk-settings.desktop"
+# Named after the application ID so GNOME matches the window to the launcher.
+icon="$HOME/.local/share/icons/hicolor/scalable/apps/id.lamayuda.zDesk.Settings.svg"
 
 install -D -m 0755 target/release/zdesk "${widget}.new"
 mv -f -- "${widget}.new" "$widget"
 install -D -m 0755 settings/target/release/zdesk-settings "${settings}.new"
 mv -f -- "${settings}.new" "$settings"
+install -D -m 0644 icon/zdesk.svg "${icon}.new"
+mv -f -- "${icon}.new" "$icon"
+# A newer theme folder makes GTK skip a stale icon-theme.cache and find the icon.
+touch -- "$HOME/.local/share/icons/hicolor"
 
 mkdir -p -- "$(dirname -- "$launcher")"
 cat > "${launcher}.new" <<EOF
@@ -39,7 +45,7 @@ GenericName[id]=Desktop widget settings
 Comment=Adjust clock, greeting and sensor widgets
 Comment[id]=Adjust clock, greeting and sensor widgets
 Exec=$settings
-Icon=preferences-system
+Icon=id.lamayuda.zDesk.Settings
 Terminal=false
 Categories=Settings;
 Keywords=zDesk;Clock;Desktop;Widget;

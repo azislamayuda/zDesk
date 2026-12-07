@@ -117,6 +117,29 @@ impl Store {
         Ok(())
     }
 
+    /// `rings.enabled` is optional; a missing key means the rings are shown.
+    pub fn rings_enabled(&self) -> Result<bool, String> {
+        match self.item("rings", "enabled") {
+            Ok(item) => item
+                .as_bool()
+                .ok_or_else(|| "rings.enabled must be true or false".to_owned()),
+            Err(_) => Ok(true),
+        }
+    }
+
+    pub fn set_rings_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        if self.item("rings", "enabled").is_ok() {
+            return self.set_value("rings", "enabled", Value::from(enabled));
+        }
+        self.document
+            .as_table_mut()
+            .get_mut("rings")
+            .and_then(Item::as_table_mut)
+            .ok_or("[rings] is missing")?
+            .insert("enabled", value(enabled));
+        Ok(())
+    }
+
     pub fn get_f64(&self, section: &str, key: &str) -> Result<f64, String> {
         self.item(section, key)?
             .as_float()
@@ -438,6 +461,41 @@ mod tests {
         assert_eq!(
             fs::metadata(&fixture.config).unwrap().permissions().mode() & 0o777,
             0o640
+        );
+    }
+
+    #[test]
+    fn rings_enabled_is_saved_without_losing_comments_or_ring_settings() {
+        let fixture = Fixture::new();
+        fs::write(
+            &fixture.config,
+            "[clock]\nfont_size = 180.0\n\n# ring comment\n[rings]\nrefresh_ms = 2000 # keep this\nradius = 42.0\n\n[rings.cpu]\ncenter_x = 100\n",
+        )
+        .unwrap();
+        let mut store = fixture.store();
+        assert!(store.rings_enabled().unwrap());
+        store.set_rings_enabled(false).unwrap();
+        store.save().unwrap();
+        let saved = fs::read_to_string(&fixture.config).unwrap();
+        assert!(saved.contains("# ring comment"));
+        assert!(saved.contains("refresh_ms = 2000 # keep this"));
+        assert!(saved.contains("radius = 42.0"));
+        assert!(saved.contains("[rings.cpu]\ncenter_x = 100"));
+        let rings = saved.find("[rings]\n").unwrap();
+        let enabled = saved.find("enabled = false").unwrap();
+        assert!(rings < enabled && enabled < saved.find("[rings.cpu]").unwrap());
+
+        let mut store = fixture.store();
+        assert!(!store.rings_enabled().unwrap());
+        store.set_rings_enabled(true).unwrap();
+        store.save().unwrap();
+        assert!(fixture.store().rings_enabled().unwrap());
+        assert_eq!(
+            fs::read_to_string(&fixture.config)
+                .unwrap()
+                .matches("enabled")
+                .count(),
+            1
         );
     }
 

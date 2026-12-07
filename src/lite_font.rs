@@ -22,6 +22,7 @@ struct GlyphMask {
     advance: f32,
 }
 
+#[derive(Clone)]
 struct PlacedGlyph {
     mask: Rc<GlyphMask>,
     x: i32,
@@ -35,6 +36,7 @@ pub struct LiteFont {
 }
 
 /// Text positioned in desktop-window coordinates.
+#[derive(Clone)]
 pub struct PreparedText {
     glyphs: Vec<PlacedGlyph>,
     shift_x: i32,

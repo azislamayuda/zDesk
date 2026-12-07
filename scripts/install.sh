@@ -11,6 +11,20 @@ fi
 
 cargo build --release --locked
 
+binary="$HOME/.local/bin/zdesk"
+config="$HOME/.config/zdesk/config.toml"
+service="$HOME/.config/systemd/user/zdesk.service"
+timer="$HOME/.config/systemd/user/zdesk.timer"
+guard="$HOME/.local/lib/zdesk/login-guard.sh"
+
+# Check the config this install will use before changing anything, so a
+# missing font leaves the current installation untouched.
+if [[ -e "$config" ]] && ! cmp -s "$config" config/v0.1.toml; then
+  target/release/zdesk --check-config "$config"
+else
+  target/release/zdesk --check-config config/default.toml
+fi
+
 # Fail closed on updates: do not leave any previously enabled zDesk startup
 # units running while replacing the binary or unit files. The user must
 # explicitly opt in to automatic startup after testing this release.
@@ -24,12 +38,6 @@ for unit in zdesk.timer zdesk.service; do
     systemctl --user disable "$unit"
   fi
 done
-
-binary="$HOME/.local/bin/zdesk"
-config="$HOME/.config/zdesk/config.toml"
-service="$HOME/.config/systemd/user/zdesk.service"
-timer="$HOME/.config/systemd/user/zdesk.timer"
-guard="$HOME/.local/lib/zdesk/login-guard.sh"
 
 install -D -m 0755 target/release/zdesk "${binary}.new"
 mv -f -- "${binary}.new" "$binary"
@@ -63,7 +71,6 @@ fi
 install -D -m 0644 systemd/zdesk.timer "$timer"
 install -D -m 0755 scripts/login-guard.sh "$guard"
 systemctl --user daemon-reload
-"$binary" --check-config
 
 echo "Installed: $binary"
 echo "Service ready: $service"

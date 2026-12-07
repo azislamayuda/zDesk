@@ -17,8 +17,8 @@ use x11rb::protocol::render::{ConnectionExt as RenderConnectionExt, PictType};
 use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
 use x11rb::protocol::xproto::{
     AtomEnum, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as XConnectionExt,
-    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, PropMode, VisualClass,
-    WindowClass,
+    CreateGCAux, CreateWindowAux, EventMask, ImageFormat, ImageOrder, PropMode, Screen,
+    VisualClass, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -65,11 +65,11 @@ impl Display {
         let (conn, screen_number) = x11rb::connect(None)
             .map_err(|error| format!("cannot connect to XWayland via DISPLAY: {error}"))?;
         let setup = conn.setup();
-        let root = setup
+        let screen = setup
             .roots
             .get(screen_number)
-            .ok_or("X11 screen number is not present in the server setup")?
-            .root;
+            .ok_or("X11 screen number is not present in the server setup")?;
+        let root = screen.root;
         let format = setup
             .pixmap_formats
             .iter()
@@ -84,7 +84,7 @@ impl Display {
         if (shape.major_version, shape.minor_version) < (1, 1) {
             return Err("XWayland SHAPE input regions are unavailable".into());
         }
-        let visual = find_argb_visual(&conn, screen_number)?;
+        let visual = find_argb_visual(&conn, screen, screen_number)?;
         let atoms = intern_atoms(&conn)?;
 
         let colormap = conn.generate_id()?;
@@ -98,7 +98,7 @@ impl Display {
         conn.create_gc(gc, pixmap, &CreateGCAux::new())?.check()?;
         conn.free_pixmap(pixmap)?;
 
-        let monitors = MonitorSource::new(&conn, screen_number)?;
+        let monitors = MonitorSource::new(&conn, screen);
         if monitors.randr() {
             // Subscribe before the first query so a hotplug during startup is not lost.
             conn.randr_select_input(
@@ -400,7 +400,7 @@ pub fn run(
     let mut app = App {
         clock_text: widgets::prepare_clock(clock_font, clock_size, settings, clock)?,
         scene_key: widgets::scene_key(settings, clock),
-        main_scene: fonts.prepare_main(settings, clock)?,
+        main_scene: fonts.prepare_main(settings, clock),
         display,
         settings,
         clock_font,
@@ -421,7 +421,7 @@ pub fn run(
         sensor_error_reported: false,
         x_errors: 0,
     };
-    let layout = app.display.monitors.query(&app.display.conn)?;
+    let layout = app.display.monitors.query(&app.display.conn);
     app.reconcile(layout)?;
     let result = app.event_loop();
     exit_result(result, app.settle_at.is_none())
@@ -529,11 +529,8 @@ impl App<'_> {
 
     fn refresh_monitors(&mut self) -> AppResult<()> {
         self.monitor_due = None;
-        let result = self
-            .display
-            .monitors
-            .query(&self.display.conn)
-            .and_then(|layout| self.reconcile(layout));
+        let layout = self.display.monitors.query(&self.display.conn);
+        let result = self.reconcile(layout);
         match result {
             Ok(()) => self.monitor_failures = 0,
             Err(error) => {
@@ -597,7 +594,7 @@ impl App<'_> {
         let key = widgets::scene_key(self.settings, current);
         if key != self.scene_key {
             self.scene_key = key;
-            self.main_scene = self.fonts.prepare_main(self.settings, current)?;
+            self.main_scene = self.fonts.prepare_main(self.settings, current);
         }
         for pair in &mut self.windows {
             pair.main.dirty = true;
@@ -774,12 +771,11 @@ where
     Ok(())
 }
 
-fn find_argb_visual(conn: &RustConnection, screen_number: usize) -> AppResult<u32> {
-    let screen = conn
-        .setup()
-        .roots
-        .get(screen_number)
-        .ok_or("X11 screen number is not present in the server setup")?;
+fn find_argb_visual(
+    conn: &RustConnection,
+    screen: &Screen,
+    screen_number: usize,
+) -> AppResult<u32> {
     let formats = conn.render_query_pict_formats()?.reply()?;
     let pict_screen = formats
         .screens

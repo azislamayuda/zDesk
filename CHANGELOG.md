@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.6
+
+### Show or hide the rings
+- New optional key `enabled` in `[rings]`. With `enabled = false` the widget creates no ring window, reads no sensor files and does not load the ring font; the other ring settings stay in the file. A config without the key shows the rings as before.
+- zDesk Settings has a **Show rings** switch in the rings section. The theme preview hides the rings when it is off. Save & Apply uses the existing validate-and-restart path.
+- zDesk 0.1.5 and older reject the `enabled` key. Before rolling back, delete that line from `~/.config/zdesk/config.toml`.
+- Measured on the same desktop, 15 seconds after start, two runs each: rings on VmRSS 4,036 / 4,032 KiB and RssAnon 680 / 640 KiB; rings off VmRSS 3,544 / 3,720 KiB and RssAnon 488 / 568 KiB.
+
+### Settings icon
+- zDesk Settings has its own icon (`icon/zdesk.svg`), installed as `id.lamayuda.zDesk.Settings` in `~/.local/share/icons/hicolor/scalable/apps/`. The launcher uses that name, which matches the application ID, so GNOME shows the same icon in the app grid, the dock and the window switcher.
+
+### Memory
+- The weekday labels and the four greetings are laid out once at startup, and their font files are then released. They are fixed text, so keeping two whole font files in memory was not needed. Measured on the same desktop, 15 seconds after start: private memory 940 → 566 KiB, RSS about 4.3 → 3.9 MiB. A test compares the new and old drawing pixel by pixel for all 7 weekdays, all 4 greeting times and every theme preset.
+- A greeting text the font cannot draw is now reported at startup and by `--check-config`, not first when that time of day arrives.
+
+### Installer
+- `install.sh` checks the configuration with the new binary before it stops, disables or copies anything. A missing font now leaves the current installation as it was. The check uses the existing `~/.config/zdesk/config.toml`, or `config/default.toml` on a first install. Disabling autostart during an upgrade is unchanged.
+
+### Cleanup
+- The X11 screen is looked up once at startup instead of in three places, with the same bounds check.
+- Removed `scripts/compare-release-size.sh` (the `opt-level = "s"` choice is settled), `docs/LEGACY-CHANGELOG.md` and the outdated `docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md`. The theme preset colors from that guide are now in the README.
+- Startup path unchanged: `zdesk.service`, `zdesk.timer`, `login-guard.sh` and the startup guard code were not modified.
+
+### Dependencies
+- Settings: `pin-project-lite` 0.2.19 replaces the yanked 0.2.18; `memchr` 2.8.4.
+- Widget: patch updates for crates used only by tests; the crates linked into `zdesk` are unchanged. `ttf-parser` stays (unmaintained, and no replacement is smaller).
+
 ## 0.1.5
 
 ### Stability
@@ -82,6 +109,5 @@
 - Reset the release version to 0.1.0 for both Rust packages.
 - Renamed binaries, user configuration paths, systemd units, desktop launcher, and startup guard paths to zdesk.
 - Retained clock, weekday, greeting, CPU/temperature/RAM rings, multi-monitor support, settings, and safe delayed startup.
-- Preserved previous development notes in `docs/LEGACY-CHANGELOG.md`.
 - Stop on unexpected XWayland desktop-window destruction rather than risk a window recreation loop.
 - Disable previously enabled zDesk startup units during installation; automatic startup remains opt-in.

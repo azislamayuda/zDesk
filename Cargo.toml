@@ -1,6 +1,6 @@
 [package]
 name = "zdesk"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Lightweight transparent desktop widgets for Ubuntu GNOME XWayland"
 license = "MIT"
@@ -18,8 +18,8 @@ tiny-skia = { version = "=0.12.0", default-features = false, features = ["std"] 
 toml = { version = "=0.9.8", default-features = false, features = ["std", "serde", "parse"] }
 
 [profile.release]
-# Measured for v0.1.3: "s" gave the smallest executable and drew frames
-# faster than opt-level 3 (see scripts/compare-release-size.sh).
+# Measured: "s" gave the smallest executable and drew frames
+# faster than opt-level 3.
 opt-level = "s"
 strip = true
 lto = true

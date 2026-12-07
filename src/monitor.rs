@@ -1,10 +1,8 @@
 //! Find each physical display for the desktop widgets. XWayland's root screen
 //! spans all monitors, so centering against it can put widgets between displays.
 
-use crate::AppResult;
-use x11rb::connection::Connection;
 use x11rb::protocol::randr::{ConnectionExt as RandrConnectionExt, MonitorInfo};
-use x11rb::protocol::xproto::ConnectionExt as XConnectionExt;
+use x11rb::protocol::xproto::{ConnectionExt as XConnectionExt, Screen};
 use x11rb::rust_connection::RustConnection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +17,8 @@ pub struct Rect {
 /// single GetMonitors request (plus the root geometry for the fallback).
 pub struct MonitorSource {
     root: u32,
-    screen_number: usize,
+    /// Root size from the connection setup, used if GetGeometry fails.
+    initial_root: Rect,
     randr: bool,
 }
 
@@ -31,30 +30,29 @@ pub struct Layout {
 }
 
 impl MonitorSource {
-    pub fn new(conn: &RustConnection, screen_number: usize) -> AppResult<Self> {
-        let root = conn
-            .setup()
-            .roots
-            .get(screen_number)
-            .ok_or("X11 screen number is not present in the server setup")?
-            .root;
+    pub fn new(conn: &RustConnection, screen: &Screen) -> Self {
         let randr = conn
             .randr_query_version(1, 5)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
             .is_some_and(|reply| (reply.major_version, reply.minor_version) >= (1, 5));
-        Ok(Self {
-            root,
-            screen_number,
+        Self {
+            root: screen.root,
+            initial_root: Rect {
+                x: 0,
+                y: 0,
+                width: screen.width_in_pixels,
+                height: screen.height_in_pixels,
+            },
             randr,
-        })
+        }
     }
 
     pub fn randr(&self) -> bool {
         self.randr
     }
 
-    pub fn query(&self, conn: &RustConnection) -> AppResult<Layout> {
+    pub fn query(&self, conn: &RustConnection) -> Layout {
         let monitors = if self.randr {
             conn.randr_get_monitors(self.root, true)
                 .ok()
@@ -64,31 +62,21 @@ impl MonitorSource {
         } else {
             Vec::new()
         };
-        Ok(select_all(&monitors, root_rect(conn, self.screen_number)?))
+        select_all(&monitors, self.root_rect(conn))
     }
-}
 
-fn root_rect(conn: &RustConnection, screen_number: usize) -> AppResult<Rect> {
-    let screen = conn
-        .setup()
-        .roots
-        .get(screen_number)
-        .ok_or("X11 screen number is not present in the server setup")?;
-    let mut root = Rect {
-        x: 0,
-        y: 0,
-        width: screen.width_in_pixels,
-        height: screen.height_in_pixels,
-    };
-    // `setup().roots` is a connection snapshot. The root window can grow or
-    // shrink after hotplug, so query its current geometry each time.
-    if let Ok(cookie) = conn.get_geometry(screen.root) {
-        if let Ok(geometry) = cookie.reply() {
-            root.width = geometry.width;
-            root.height = geometry.height;
+    fn root_rect(&self, conn: &RustConnection) -> Rect {
+        let mut root = self.initial_root;
+        // `setup().roots` is a connection snapshot. The root window can grow or
+        // shrink after hotplug, so query its current geometry each time.
+        if let Ok(cookie) = conn.get_geometry(self.root) {
+            if let Ok(geometry) = cookie.reply() {
+                root.width = geometry.width;
+                root.height = geometry.height;
+            }
         }
+        root
     }
-    Ok(root)
 }
 
 fn select_all(monitors: &[MonitorInfo], root: Rect) -> Layout {

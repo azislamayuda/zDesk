@@ -19,6 +19,7 @@ enum Editor {
     Text(adw::EntryRow),
     /// A drop-down whose position maps to one of these stored values.
     Choice(adw::ComboRow, &'static [&'static str]),
+    Switch(adw::SwitchRow),
 }
 
 #[derive(PartialEq)]
@@ -26,6 +27,7 @@ enum FieldValue {
     Float(f64),
     Integer(i64),
     Text(String),
+    Bool(bool),
 }
 
 struct Field {
@@ -41,6 +43,7 @@ impl Field {
             Editor::Float(row) => FieldValue::Float(row.value()),
             Editor::Integer(row) => FieldValue::Integer(row.value().round() as i64),
             Editor::Text(row) => FieldValue::Text(row.text().to_string()),
+            Editor::Switch(row) => FieldValue::Bool(row.is_active()),
             Editor::Choice(row, values) => {
                 // GTK reports u32::MAX when nothing is selected.
                 let value = values.get(row.selected() as usize).unwrap_or(&values[0]);
@@ -53,12 +56,13 @@ impl Field {
         match (value, &self.editor) {
             (FieldValue::Float(value), _) => store.set_f64(self.section, self.key, value),
             (FieldValue::Integer(value), _) => store.set_i64(self.section, self.key, value),
-            // These two keys may be absent from older files and are added on save.
+            // These three keys may be absent from older files and are added on save.
             (FieldValue::Text(value), Editor::Choice(..)) if self.section == "theme" => {
                 store.set_theme_preset(&value)
             }
             (FieldValue::Text(value), Editor::Choice(..)) => store.set_clock_format(&value),
             (FieldValue::Text(value), _) => store.set_text(self.section, self.key, &value),
+            (FieldValue::Bool(value), _) => store.set_rings_enabled(value),
         }
     }
 }
@@ -351,7 +355,17 @@ fn build_fields(store: &Store) -> Result<(Vec<adw::PreferencesGroup>, Vec<Field>
         &THEME_PRESETS,
         &store.theme_preset()?,
     )?;
-    add_theme_preview(&appearance, &theme, store)?;
+    let has_rings = store.get_i64("rings_window", "width").is_ok();
+    let show_rings = if has_rings {
+        let row = adw::SwitchRow::new();
+        row.set_title("Show rings");
+        row.set_subtitle("Off: no ring windows and no sensor reads. Ring settings stay saved.");
+        row.set_active(store.rings_enabled()?);
+        Some(row)
+    } else {
+        None
+    };
+    add_theme_preview(&appearance, &theme, show_rings.as_ref(), store)?;
     groups.push(appearance);
 
     let main_width = store.get_i64("window", "width")?;
@@ -505,6 +519,10 @@ fn build_fields(store: &Store) -> Result<(Vec<adw::PreferencesGroup>, Vec<Field>
             "Rings and sensors",
             "CPU, temperature, RAM, and refresh interval. The rings are only redrawn when a value visibly changes.",
         );
+        if let Some(row) = show_rings {
+            rings.add(&row);
+            form.push("rings", "enabled", Editor::Switch(row));
+        }
         form.text(&rings, "rings", "font_path", "Ring font path")?;
         form.number(
             &rings,
@@ -576,6 +594,7 @@ fn build_fields(store: &Store) -> Result<(Vec<adw::PreferencesGroup>, Vec<Field>
 fn add_theme_preview(
     group: &adw::PreferencesGroup,
     theme: &adw::ComboRow,
+    show_rings: Option<&adw::SwitchRow>,
     store: &Store,
 ) -> Result<(), String> {
     let preview = adw::ActionRow::new();
@@ -602,19 +621,34 @@ fn add_theme_preview(
             .unwrap_or_default(),
         "#FF6464",
     );
-    let update = move |index: u32| {
-        let (text, accent) = match index {
-            1 => ("#E5E7EB", "#A3A3A3"),
-            2 => ("#ECEFF4", "#88C0D0"),
-            3 => ("#F2EBFF", "#DB56EF"),
-            _ => (base_text.as_str(), base_accent.as_str()),
-        };
-        preview_text.set_markup(&format!(
-            "<span foreground='{text}' size='large'>09:41</span>  <span foreground='{accent}'>CPU  TEMP  RAM</span>"
-        ));
+    let update = {
+        let theme = theme.clone();
+        let show_rings = show_rings.cloned();
+        move || {
+            let (text, accent) = match theme.selected() {
+                1 => ("#E5E7EB", "#A3A3A3"),
+                2 => ("#ECEFF4", "#88C0D0"),
+                3 => ("#F2EBFF", "#DB56EF"),
+                _ => (base_text.as_str(), base_accent.as_str()),
+            };
+            let rings = if show_rings.as_ref().is_none_or(|row| row.is_active()) {
+                format!("  <span foreground='{accent}'>CPU  TEMP  RAM</span>")
+            } else {
+                String::new()
+            };
+            preview_text.set_markup(&format!(
+                "<span foreground='{text}' size='large'>09:41</span>{rings}"
+            ));
+        }
     };
-    update(theme.selected());
-    theme.connect_selected_notify(move |row| update(row.selected()));
+    update();
+    theme.connect_selected_notify({
+        let update = update.clone();
+        move |_| update()
+    });
+    if let Some(row) = show_rings {
+        row.connect_active_notify(move |_| update());
+    }
     group.add(&preview);
     Ok(())
 }

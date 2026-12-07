@@ -1,3 +1,5 @@
+<img src="icon/zdesk.svg" alt="zDesk icon" width="64" height="64">
+
 # zDesk
 
 zDesk is a lightweight desktop widget for Ubuntu GNOME, similar to Conky, written in Rust. It draws on the desktop through XWayland and shows:
@@ -5,15 +7,15 @@ zDesk is a lightweight desktop widget for Ubuntu GNOME, similar to Conky, writte
 - a digital clock (24-hour or 12-hour)
 - weekday labels with a dot for the current day
 - a greeting that changes with the time of day
-- circular CPU usage, CPU temperature and RAM usage rings
+- circular CPU usage, CPU temperature and RAM usage rings, which you can hide
 
 The widget is a small native process with transparent, click-through windows on every monitor. A separate GTK4/libadwaita app, **zDesk Settings**, edits the configuration and controls autostart. GTK is never loaded into the widget itself.
 
-**Version:** 0.1.5 · **Author:** Azis Lamayuda · **License:** [MIT](LICENSE) · **History:** [CHANGELOG.md](CHANGELOG.md)
+**Version:** 0.1.6 · **Author:** Azis Lamayuda · **License:** [MIT](LICENSE) · **History:** [CHANGELOG.md](CHANGELOG.md)
 
 ## Requirements
 
-zDesk 0.1.5 was tested on:
+zDesk 0.1.6 was tested on:
 
 - Ubuntu 26.04.1 LTS
 - GNOME Shell 50.1, Wayland session with XWayland
@@ -22,7 +24,7 @@ Other distributions, desktops and compositors have not been tested.
 
 To build it you need:
 
-- Rust 1.88 or newer, with Cargo (tested with Rust 1.100.0)
+- Rust 1.88 or newer, with Cargo (tested with Rust 1.100.1)
 - `build-essential` and `pkg-config`
 - for zDesk Settings: GTK 4 and **libadwaita 1.9 or newer** development files (`settings/Cargo.toml` enables the libadwaita `v1_9` feature; tested with GTK 4.22.4 and libadwaita 1.9.1)
 - the font files named in the configuration (see step 2 below)
@@ -104,7 +106,7 @@ Check that all four files are in place:
 ls ~/.local/share/fonts/Monoton-Regular.ttf ~/.local/share/fonts/BebasNeue-Regular.ttf ~/.local/share/fonts/Roboto/static/Roboto-Regular.ttf /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf
 ```
 
-Expected: four paths listed and no `No such file or directory`. Install the fonts **before** step 5: `install.sh` ends with a configuration check, and that check fails if a font is missing. If you prefer other fonts, change the `font_path` values in your configuration instead (see [Configuration](#configuration)).
+Expected: four paths listed and no `No such file or directory`. Install the fonts **before** step 5: `install.sh` checks the configuration first and stops if a font is missing. If you prefer other fonts, change the `font_path` values in your configuration instead (see [Configuration](#configuration)).
 
 ### 3. Get the source
 
@@ -134,7 +136,7 @@ Expected: each command ends with `test result: ok.` and `0 failed`.
 bash scripts/install.sh
 ```
 
-This builds the release binary, installs it with the configuration and the systemd user units, and runs `zdesk --check-config`. Expected last lines:
+This builds the release binary, checks the configuration with it, then installs it with the configuration and the systemd user units. The check uses your existing `~/.config/zdesk/config.toml`, or `config/default.toml` on a first install. Expected output after the build:
 
 ```text
 configuration and font OK: /home/<you>/.config/zdesk/config.toml
@@ -144,7 +146,7 @@ Safe startup timer ready: /home/<you>/.config/systemd/user/zdesk.timer
 All zDesk autostart units are disabled. Enable only after manual GNOME/XWayland testing. Conky was not changed.
 ```
 
-An existing `~/.config/zdesk/config.toml` is kept. If a font is missing, the script stops with an error after the binary and units are already copied; install the font and run the script again.
+An existing `~/.config/zdesk/config.toml` is kept. If a font is missing, the script stops with an error before anything is stopped or copied; install the font and run the script again.
 
 ### 6. Install zDesk Settings
 
@@ -152,7 +154,7 @@ An existing `~/.config/zdesk/config.toml` is kept. If a font is missing, the scr
 bash scripts/install-settings.sh
 ```
 
-This builds both programs, installs `zdesk-settings` and reinstalls the `zdesk` widget binary from the same source. Expected last lines:
+This builds both programs, installs `zdesk-settings`, its launcher and its icon (`~/.local/share/icons/hicolor/scalable/apps/id.lamayuda.zDesk.Settings.svg`), and reinstalls the `zdesk` widget binary from the same source. Expected last lines:
 
 ```text
 Settings installed: /home/<you>/.local/bin/zdesk-settings
@@ -166,7 +168,7 @@ The zDesk service and timer are unchanged; the settings app does not start autom
 zdesk --version
 ```
 
-Expected: `zDesk 0.1.5`. If the shell reports `command not found`, log out and back in so that `~/.local/bin` is on your `PATH`.
+Expected: `zDesk 0.1.6`. If the shell reports `command not found`, log out and back in so that `~/.local/bin` is on your `PATH`.
 
 ```bash
 zdesk --check-config
@@ -273,14 +275,14 @@ OnActiveSec=30s
 
 ### Rolling back
 
-To go back to the previous release, install the `v0.1.4` tag from your clone:
+To go back to the previous release, install the `v0.1.5` tag from your clone:
 
 ```bash
 git fetch --tags
 ```
 
 ```bash
-git checkout v0.1.4
+git checkout v0.1.5
 ```
 
 ```bash
@@ -288,6 +290,8 @@ bash scripts/install.sh
 ```
 
 Run `bash scripts/install-settings.sh` as well if you want Settings at the same version; otherwise Settings warns that the versions differ. Then turn autostart on again from Settings. To return to the latest code later, run `git checkout main`.
+
+If your config contains `enabled` under `[rings]` (written by **Show rings** in Settings), delete that line before installing v0.1.5, or the older widget rejects the file.
 
 **Do not roll back to v0.1.3.** Its 2-second start could be the program that woke Xwayland right after login, which caused the Xwayland crashes and forced logouts fixed in 0.1.4.
 
@@ -317,7 +321,7 @@ Settings runs only while its window is open.
 
 All of these run as your user, without `sudo`.
 
-The rest of the window edits the theme, clock, weekday labels, greeting, positions, ring colors and fonts, and the sensor refresh interval. **Save & Apply** validates the values, keeps unrelated values and comments in the file, and restarts the widget if it is running.
+The rest of the window edits the theme, clock, weekday labels, greeting, positions, ring colors and fonts, and the sensor refresh interval. **Show rings** in the rings section turns the ring window on or off; the theme preview follows it. **Save & Apply** validates the values, keeps unrelated values and comments in the file, and restarts the widget if it is running.
 
 ## Configuration
 
@@ -330,10 +334,21 @@ The file is TOML and must keep all of its sections; a file with only a few secti
 
 Theme presets, set in `[theme]`:
 
-- `default`, `minimal_dark`, `nord`, `cyberpunk`: preset colors are applied when drawing; the colors saved in the file are not changed.
-- `custom`: uses the colors saved in the clock, weekday, greeting and rings sections.
+- `default`, `custom`: use the colors saved in the clock, weekday, greeting and rings sections.
+- `minimal_dark`, `nord`, `cyberpunk`: replace those colors when the widget loads the file; the colors saved in the file are not changed. Switch to `custom` to use your own colors again.
+
+| Preset | Clock and text | First accent | Ring background |
+| --- | --- | --- | --- |
+| `default`, `custom` | from the file | from the file | from the file |
+| `minimal_dark` | `#E5E7EB` | `#A3A3A3` | `#282828C8` |
+| `nord` | `#ECEFF4` | `#88C0D0` | `#2E3440D1` |
+| `cyberpunk` | `#F2EBFF` | `#DB56EF` | `#101122D8` |
+
+A preset colors the clock, weekday labels and dots, greeting text and name, and the ring strokes, labels, values and background. Fonts and sizes are not part of a preset.
 
 Clock format, set in `[clock]`: `24h` (default) or `12h` (shows AM/PM and shrinks to fit).
+
+Rings, set in `[rings]`: `enabled = false` hides the rings. The widget then creates no ring window, reads no sensor files and does not load the ring font; the other ring settings stay in the file for later. Without the key, or with `enabled = true`, the rings are shown. zDesk 0.1.5 and older reject the `enabled` key, so remove that line before rolling back.
 
 Example: change these lines in your existing `config.toml` for the Nord theme, a 12-hour clock and your own name:
 
@@ -354,7 +369,7 @@ Check the file after editing:
 zdesk --check-config
 ```
 
-To check a different file, pass its path: `zdesk --check-config /path/to/file.toml`. The widget itself takes no config path argument; it always reads `~/.config/zdesk/config.toml`. Every available key is listed with comments in [config/default.toml](config/default.toml). Theme details are in [docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md](docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md).
+To check a different file, pass its path: `zdesk --check-config /path/to/file.toml`. The widget itself takes no config path argument; it always reads `~/.config/zdesk/config.toml`. Every available key is listed with comments in [config/default.toml](config/default.toml).
 
 ## Troubleshooting
 
@@ -416,10 +431,10 @@ Remove the login guard and its recovery marker:
 rm -rf ~/.local/lib/zdesk ~/.cache/zdesk
 ```
 
-Remove the Settings launcher:
+Remove the Settings launcher and its icon:
 
 ```bash
-rm -f ~/.local/share/applications/id.lamayuda.zDesk.Settings.desktop
+rm -f ~/.local/share/applications/id.lamayuda.zDesk.Settings.desktop ~/.local/share/icons/hicolor/scalable/apps/id.lamayuda.zDesk.Settings.svg
 ```
 
 Optional, removes your configuration and its backups:
@@ -449,15 +464,14 @@ cargo test --manifest-path settings/Cargo.toml --locked
 cargo build --manifest-path settings/Cargo.toml --release --locked
 ```
 
-The release widget binary for 0.1.5 is 680,528 bytes (built with Rust 1.100.0; size depends on the toolchain).
+The release widget binary for 0.1.6 is 681,264 bytes (built with Rust 1.100.1; size depends on the toolchain).
 
 - `bash scripts/benchmark.sh 60` samples the running widget's CPU and memory from `/proc` for 60 seconds, and Conky's too if it is running. Results depend on the machine and monitor setup.
-- `bash scripts/compare-release-size.sh` builds the widget with `opt-level` 3, `s` and `z` in separate target folders, without installing anything. Releases use `opt-level = "s"`.
 - The `toml` and `tiny-skia` crates are dev-dependencies only: tests compare zDesk's own TOML reader and rasterizer against them. They are not linked into the widget.
 
 ### Draft releases
 
-Pushing a version change in both `Cargo.toml` files to `main` runs the `zDesk Draft Release` workflow ([.github/workflows/release-draft.yml](.github/workflows/release-draft.yml)). It can also be started from **Actions → zDesk Draft Release → Run workflow**. It tests both packages on Ubuntu 26.04 and creates an unpublished draft `vX.Y.Z` with notes from `CHANGELOG.md`. It never publishes. See [docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md](docs/v0.1.3-CUSTOMIZATION-AND-RELEASE.md).
+Pushing a version change in both `Cargo.toml` files to `main` runs the `zDesk Draft Release` workflow ([.github/workflows/release-draft.yml](.github/workflows/release-draft.yml)). It can also be started from **Actions → zDesk Draft Release → Run workflow**. It tests both packages on Ubuntu 26.04 and creates an unpublished draft `vX.Y.Z` with notes from `CHANGELOG.md`. It never publishes, and an existing tag that points to another commit is never moved.
 
 ### Repository layout
 
@@ -465,11 +479,11 @@ Pushing a version change in both `Cargo.toml` files to `main` runs the `zDesk Dr
 zDesk/
 ├── Cargo.toml, Cargo.lock
 ├── config/      default.toml (current), v0.1.toml (original clock-only config)
+├── icon/        zdesk.svg, the zDesk Settings icon
 ├── src/         the widget (X11/XWayland, no GTK)
 ├── settings/    zDesk Settings, a separate GTK4/libadwaita Cargo package
-├── scripts/     installers, login guard, benchmark, size comparison
-├── systemd/     zdesk.service and zdesk.timer (user units)
-└── docs/        customization guide and legacy notes
+├── scripts/     installers, login guard, benchmark
+└── systemd/     zdesk.service and zdesk.timer (user units)
 ```
 
 ## Limitations

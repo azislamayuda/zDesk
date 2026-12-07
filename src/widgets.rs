@@ -89,38 +89,85 @@ fn greeting_period(style: &Greeting, hour: i32) -> usize {
     }
 }
 
+/// Greeting text, name and suffix on one baseline, centered as one run.
+fn prepare_greeting(
+    style: &Greeting,
+    font: &LiteFont,
+    prefix: &str,
+) -> AppResult<Vec<PreparedText>> {
+    let mut parts = Vec::with_capacity(3);
+    let mut pen_x = 0.0_f32;
+    for (value, color) in [
+        (prefix, style.rgba),
+        (style.name.as_str(), style.name_rgba),
+        (style.suffix.as_str(), style.rgba),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        let text = font.prepare_text_at(value, style.font_size, pen_x.round() as i32, 0, color)?;
+        pen_x += text.advance_width();
+        parts.push(text);
+    }
+    let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for part in &parts {
+        let (left, top, right, bottom) = part.visual_bounds();
+        bounds.0 = bounds.0.min(left);
+        bounds.1 = bounds.1.min(top);
+        bounds.2 = bounds.2.max(right);
+        bounds.3 = bounds.3.max(bottom);
+    }
+    let dx = style.center_x - (bounds.0 + bounds.2) / 2;
+    let dy = style.center_y - (bounds.1 + bounds.3) / 2;
+    for part in &mut parts {
+        part.translate(dx, dy);
+    }
+    Ok(parts)
+}
+
+/// Weekday labels and the four greetings are fixed text, so they are laid out
+/// once at startup and their font files are not kept in memory.
 pub struct Fonts {
-    weekday: Option<LiteFont>,
-    greeting: Option<LiteFont>,
+    weekday: Vec<PreparedText>,
+    greetings: Vec<Vec<PreparedText>>,
     rings: Option<LiteFont>,
 }
 
 impl Fonts {
     pub fn load(settings: &Settings) -> AppResult<Self> {
-        let fonts = Self {
-            weekday: settings
-                .weekday
-                .as_ref()
-                .map(|w| LiteFont::load(&w.label_font_file))
-                .transpose()?,
-            greeting: settings
-                .greeting
-                .as_ref()
-                .map(|g| LiteFont::load(&g.font_file))
-                .transpose()?,
-            rings: settings
-                .rings
-                .as_ref()
-                .map(|r| LiteFont::load(&r.font_file))
-                .transpose()?,
-        };
+        let weekday_font = settings
+            .weekday
+            .as_ref()
+            .map(|w| LiteFont::load(&w.label_font_file))
+            .transpose()?;
+        let greeting_font = settings
+            .greeting
+            .as_ref()
+            .map(|g| LiteFont::load(&g.font_file))
+            .transpose()?;
+        let rings = settings
+            .rings
+            .as_ref()
+            .map(|r| LiteFont::load(&r.font_file))
+            .transpose()?;
 
-        if let (Some(style), Some(font)) = (&settings.weekday, &fonts.weekday) {
+        let mut weekday = Vec::new();
+        if let (Some(style), Some(font)) = (&settings.weekday, &weekday_font) {
             for (index, label) in style.labels.iter().enumerate() {
                 font.validate_characters(label, &format!("weekday label {}", index + 1))?;
             }
+            for (index, label) in style.labels.iter().enumerate() {
+                weekday.push(font.prepare_text(
+                    label,
+                    style.label_font_size,
+                    style.center_x[index],
+                    style.label_center_y,
+                    style.label_rgba,
+                )?);
+            }
         }
-        if let (Some(style), Some(font)) = (&settings.greeting, &fonts.greeting) {
+        let mut greetings = Vec::new();
+        if let (Some(style), Some(font)) = (&settings.greeting, &greeting_font) {
             for (name, value) in [
                 ("greeting morning_text", &style.morning_text),
                 ("greeting afternoon_text", &style.afternoon_text),
@@ -131,8 +178,16 @@ impl Fonts {
             ] {
                 font.validate_characters(value, name)?;
             }
+            for prefix in [
+                &style.morning_text,
+                &style.afternoon_text,
+                &style.evening_text,
+                &style.night_text,
+            ] {
+                greetings.push(prepare_greeting(style, font, prefix)?);
+            }
         }
-        if let (Some(style), Some(font)) = (&settings.rings, &fonts.rings) {
+        if let (Some(style), Some(font)) = (&settings.rings, &rings) {
             for (name, ring) in [
                 ("rings.cpu", &style.cpu),
                 ("rings.temperature", &style.temperature),
@@ -144,24 +199,21 @@ impl Fonts {
             font.validate_characters("0123456789-", "rings dynamic values")?;
         }
 
-        Ok(fonts)
+        Ok(Self {
+            weekday,
+            greetings,
+            rings,
+        })
     }
 
-    pub fn prepare_main(&self, settings: &Settings, local: LocalClock) -> AppResult<MainScene> {
+    pub fn prepare_main(&self, settings: &Settings, local: LocalClock) -> MainScene {
         let mut scene = MainScene {
-            texts: Vec::new(),
+            texts: self.weekday.clone(),
             dots: Vec::new(),
         };
-        if let (Some(style), Some(font)) = (&settings.weekday, &self.weekday) {
+        if let Some(style) = &settings.weekday {
             let active_index = (local.weekday + 6) % 7;
-            for (index, label) in style.labels.iter().enumerate() {
-                scene.texts.push(font.prepare_text(
-                    label,
-                    style.label_font_size,
-                    style.center_x[index],
-                    style.label_center_y,
-                    style.label_rgba,
-                )?);
+            for index in 0..style.labels.len() {
                 let active = index == active_index;
                 let color = if !active {
                     style.inactive_rgba
@@ -182,44 +234,12 @@ impl Fonts {
                 });
             }
         }
-        if let (Some(style), Some(font)) = (&settings.greeting, &self.greeting) {
-            let prefix = match greeting_period(style, local.hour) {
-                0 => &style.morning_text,
-                1 => &style.afternoon_text,
-                2 => &style.evening_text,
-                _ => &style.night_text,
-            };
-            let mut parts = Vec::with_capacity(3);
-            let mut pen_x = 0.0_f32;
-            for (value, color) in [
-                (prefix.as_str(), style.rgba),
-                (style.name.as_str(), style.name_rgba),
-                (style.suffix.as_str(), style.rgba),
-            ] {
-                if value.is_empty() {
-                    continue;
-                }
-                let text =
-                    font.prepare_text_at(value, style.font_size, pen_x.round() as i32, 0, color)?;
-                pen_x += text.advance_width();
-                parts.push(text);
-            }
-            let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-            for part in &parts {
-                let (left, top, right, bottom) = part.visual_bounds();
-                bounds.0 = bounds.0.min(left);
-                bounds.1 = bounds.1.min(top);
-                bounds.2 = bounds.2.max(right);
-                bounds.3 = bounds.3.max(bottom);
-            }
-            let dx = style.center_x - (bounds.0 + bounds.2) / 2;
-            let dy = style.center_y - (bounds.1 + bounds.3) / 2;
-            for mut part in parts {
-                part.translate(dx, dy);
-                scene.texts.push(part);
+        if let Some(style) = &settings.greeting {
+            if let Some(parts) = self.greetings.get(greeting_period(style, local.hour)) {
+                scene.texts.extend(parts.iter().cloned());
             }
         }
-        Ok(scene)
+        scene
     }
 
     /// Refresh numeric values while retaining the prepared labels. Returns
@@ -429,7 +449,176 @@ impl RingScene {
 
 #[cfg(test)]
 mod tests {
-    use super::{ring_display, ring_fraction};
+    use super::*;
+
+    /// The v0.1.5 scene builder, which laid out text from the font every time.
+    fn reference_main_scene(settings: &Settings, local: LocalClock) -> MainScene {
+        let mut scene = MainScene {
+            texts: Vec::new(),
+            dots: Vec::new(),
+        };
+        if let Some(style) = &settings.weekday {
+            let font = LiteFont::load(&style.label_font_file).unwrap();
+            let active_index = (local.weekday + 6) % 7;
+            for (index, label) in style.labels.iter().enumerate() {
+                scene.texts.push(
+                    font.prepare_text(
+                        label,
+                        style.label_font_size,
+                        style.center_x[index],
+                        style.label_center_y,
+                        style.label_rgba,
+                    )
+                    .unwrap(),
+                );
+                let active = index == active_index;
+                let color = if !active {
+                    style.inactive_rgba
+                } else if index <= 2 {
+                    style.active_mon_wed_rgba
+                } else if index <= 5 {
+                    style.active_thu_sat_rgba
+                } else {
+                    style.active_sun_rgba
+                };
+                scene.dots.push(Dot {
+                    x: style.center_x[index] as f32,
+                    y: style.dot_center_y as f32,
+                    radius: style.dot_radius,
+                    stroke_width: style.dot_stroke_width,
+                    color,
+                    active,
+                });
+            }
+        }
+        if let Some(style) = &settings.greeting {
+            let font = LiteFont::load(&style.font_file).unwrap();
+            let prefix = match greeting_period(style, local.hour) {
+                0 => &style.morning_text,
+                1 => &style.afternoon_text,
+                2 => &style.evening_text,
+                _ => &style.night_text,
+            };
+            let mut parts = Vec::with_capacity(3);
+            let mut pen_x = 0.0_f32;
+            for (value, color) in [
+                (prefix.as_str(), style.rgba),
+                (style.name.as_str(), style.name_rgba),
+                (style.suffix.as_str(), style.rgba),
+            ] {
+                if value.is_empty() {
+                    continue;
+                }
+                let text = font
+                    .prepare_text_at(value, style.font_size, pen_x.round() as i32, 0, color)
+                    .unwrap();
+                pen_x += text.advance_width();
+                parts.push(text);
+            }
+            let mut bounds = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for part in &parts {
+                let (left, top, right, bottom) = part.visual_bounds();
+                bounds.0 = bounds.0.min(left);
+                bounds.1 = bounds.1.min(top);
+                bounds.2 = bounds.2.max(right);
+                bounds.3 = bounds.3.max(bottom);
+            }
+            let dx = style.center_x - (bounds.0 + bounds.2) / 2;
+            let dy = style.center_y - (bounds.1 + bounds.3) / 2;
+            for mut part in parts {
+                part.translate(dx, dy);
+                scene.texts.push(part);
+            }
+        }
+        scene
+    }
+
+    fn render(scene: &MainScene, settings: &Settings) -> Vec<u8> {
+        let mut canvas = Canvas::new(
+            u32::from(settings.window.width),
+            u32::from(settings.window.height),
+        );
+        scene.draw_strip(&mut canvas, 0);
+        canvas.data().to_vec()
+    }
+
+    #[test]
+    fn hidden_rings_load_no_ring_font_sensor_or_window() {
+        let default = include_str!("../config/default.toml");
+        let dir = std::env::temp_dir().join(format!("zdesk-rings-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shown_path = dir.join("shown.toml");
+        std::fs::write(&shown_path, default).unwrap();
+        let shown = match Settings::load_from_path(&shown_path) {
+            Ok(settings) => settings,
+            Err(error) => {
+                eprintln!("skipped: default fonts are not installed ({error})");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        // Without the key the rings load as before.
+        assert!(shown.rings.is_some() && shown.rings_window.is_some());
+        assert!(Fonts::load(&shown).unwrap().rings.is_some());
+
+        // A missing ring font proves the hidden rings never touch it.
+        let hidden_path = dir.join("hidden.toml");
+        let hidden_source = default
+            .replace("[rings]\n", "[rings]\nenabled = false\n")
+            .replace("Roboto/static/Roboto-Regular.ttf", "missing-ring-font.ttf");
+        std::fs::write(&hidden_path, hidden_source).unwrap();
+        let hidden = Settings::load_from_path(&hidden_path).unwrap();
+        // x11::run builds the sensor sampler from `rings` and the ring
+        // windows from `rings_window`; both are gone.
+        assert!(hidden.rings.is_none() && hidden.rings_window.is_none());
+        assert!(Fonts::load(&hidden).unwrap().rings.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepared_weekdays_and_greetings_match_the_previous_rendering() {
+        let default = include_str!("../config/default.toml");
+        let dir = std::env::temp_dir().join(format!("zdesk-scene-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for preset in ["default", "minimal_dark", "nord", "cyberpunk"] {
+            let path = dir.join(format!("{preset}.toml"));
+            let source = default.replace("preset = \"default\"", &format!("preset = \"{preset}\""));
+            std::fs::write(&path, source).unwrap();
+            let settings = match Settings::load_from_path(&path) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("skipped: default fonts are not installed ({error})");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            };
+            let fonts = Fonts::load(&settings).unwrap();
+            let greeting = settings.greeting.as_ref().unwrap();
+            let hours = [
+                greeting.morning_start,
+                greeting.afternoon_start,
+                greeting.evening_start,
+                greeting.night_start,
+            ];
+            for weekday in 0..7 {
+                for hour in hours {
+                    let local = LocalClock {
+                        hour: i32::from(hour),
+                        minute: 0,
+                        weekday,
+                    };
+                    let expected = render(&reference_main_scene(&settings, local), &settings);
+                    assert!(expected.iter().any(|&byte| byte != 0));
+                    let actual = render(&fonts.prepare_main(&settings, local), &settings);
+                    assert!(
+                        expected == actual,
+                        "{preset}: weekday {weekday}, hour {hour} differs"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cached_ring_text_keeps_the_original_display_rounding() {
