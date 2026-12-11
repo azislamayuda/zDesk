@@ -8,8 +8,8 @@ if ! command -v cargo >/dev/null 2>&1; then
   echo "Cargo is not installed." >&2
   exit 1
 fi
-if ! pkg-config --exists gtk4 libadwaita-1; then
-  echo "GTK4 and libadwaita are unavailable. Install libgtk-4-dev and libadwaita-1-dev." >&2
+if ! pkg-config --exists gtk4 || ! pkg-config --atleast-version=1.9 libadwaita-1; then
+  echo "GTK4 and libadwaita >= 1.9 are unavailable. Install libgtk-4-dev and libadwaita-1-dev." >&2
   exit 1
 fi
 

@@ -51,9 +51,8 @@ else
   echo "Existing configuration preserved: $config"
 fi
 example="$HOME/.config/zdesk/example.toml"
-if [[ ! -e "$example" ]]; then
-  install -D -m 0644 config/default.toml "$example"
-fi
+install -D -m 0644 config/default.toml "${example}.new"
+mv -f -- "${example}.new" "$example"
 # Preserve a backup of any older unit before replacing it.
 if [[ -e "$service" ]]; then
   if ! cmp -s "$service" systemd/zdesk.service; then

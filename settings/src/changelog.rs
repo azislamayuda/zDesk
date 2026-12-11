@@ -40,6 +40,7 @@ pub fn show(parent: &gtk::Window) {
         group.set_title(&format!("Version {}", release.version));
         for change in release.changes {
             let row = adw::ActionRow::new();
+            row.set_use_markup(false);
             row.set_title(change);
             row.set_title_lines(0);
             group.add(&row);

@@ -249,6 +249,7 @@ impl Store {
         fs::rename(&temp.path, &self.path)
             .map_err(|error| format!("Cannot replace {}: {error}", self.path.display()))?;
         self.original = candidate;
+        prune_old_backups(parent, 5);
         File::open(parent)
             .and_then(|dir| dir.sync_all())
             .map_err(|error| {
@@ -358,6 +359,32 @@ fn write_unique_file(
         "Cannot create a unique file in {}",
         parent.display()
     ))
+}
+
+/// Keep the newest `keep` config.toml.bak-* files so backups do not accumulate.
+fn prune_old_backups(parent: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("config.toml.bak-") {
+                return None;
+            }
+            let modified = entry.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            Some((modified, entry.path()))
+        })
+        .collect();
+    if backups.len() <= keep {
+        return;
+    }
+    backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, path) in backups.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 #[cfg(test)]
@@ -519,5 +546,28 @@ mod tests {
         store.set_text("clock", "name", "reject").unwrap();
         assert!(store.save().unwrap_err().contains("rejected"));
         assert_eq!(fs::read_to_string(&fixture.config).unwrap(), original);
+    }
+
+    #[test]
+    fn repeated_saves_keep_at_most_five_backups() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store();
+        for step in 1..=7 {
+            store
+                .set_f64("clock", "font_size", 100.0 + step as f64)
+                .unwrap();
+            store.save().unwrap();
+        }
+        let backups: Vec<_> = fs::read_dir(&fixture.dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("config.toml.bak-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 5);
     }
 }

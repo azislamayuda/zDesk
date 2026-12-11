@@ -488,7 +488,10 @@ impl App<'_> {
             }
             Event::ConfigureNotify(configure) => {
                 if let Some(window) = self.window_mut(configure.window) {
-                    if (window.width, window.height) != (configure.width, configure.height) {
+                    if configure.width > 0
+                        && configure.height > 0
+                        && (window.width, window.height) != (configure.width, configure.height)
+                    {
                         window.width = configure.width;
                         window.height = configure.height;
                         window.dirty = true;

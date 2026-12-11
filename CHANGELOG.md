@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.7
+
+### Audit & Stabilization (2026-12-11, Ubuntu 26.04.1 LTS)
+- Fixed Pango markup parsing failures in the Settings Changelog dialog by disabling markup on `adw::ActionRow` titles (lines containing `Save & Apply` now render reliably on GTK 4.22 / libadwaita 1.9).
+- Prevented opening duplicate Settings windows when relaunching `zDesk Settings` while already open; the existing window is focused instead.
+- Fixed the Settings theme preview showing `CPU TEMP RAM` on legacy configs without `[rings_window]`.
+- Fixed conflicting toasts in Settings when clicking **Start** while the recovery guard is pending, and aligned guard-marker detection with `login-guard.sh` (including empty or symlink markers).
+- Added automatic backup rotation in Settings (`Store::save`) to keep at most the 5 newest `config.toml.bak-*` files in `~/.config/zdesk/`.
+- Updated the Settings About dialog icon to `id.lamayuda.zDesk.Settings` to match the installed application icon.
+- Hardened `/proc` sensor reads (`read_start`) to retry on `EINTR`, and ignored zero-sized `ConfigureNotify` events in XWayland.
+- Updated `scripts/install-settings.sh` to enforce `libadwaita-1 >= 1.9` via `pkg-config`, and `scripts/install.sh` to atomically refresh `~/.config/zdesk/example.toml` on upgrade.
+- Bumped both `zdesk` and `zdesk-settings` packages to `0.1.7`.
+
 ## 0.1.6
 
 ### Show or hide the rings

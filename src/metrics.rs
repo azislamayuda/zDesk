@@ -106,15 +106,17 @@ fn read_start(file: &File, buffer: &mut [u8]) -> std::io::Result<usize> {
     let mut length = 0;
     while length < buffer.len() {
         let wanted = buffer.len() - length;
-        match file.read_at(&mut buffer[length..], length as u64)? {
-            0 => break,
-            read => {
+        match file.read_at(&mut buffer[length..], length as u64) {
+            Ok(0) => break,
+            Ok(read) => {
                 length += read;
                 // A short read ending a line is the whole (small) file.
                 if read < wanted && buffer[length - 1] == b'\n' {
                     break;
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
     }
     Ok(length)

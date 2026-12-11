@@ -83,6 +83,22 @@ fn guard_marker() -> PathBuf {
     home().join(".cache/zdesk/startup-pending")
 }
 
+/// Match login-guard.sh: any existing file or symlink counts as pending.
+fn read_guard_marker(path: &std::path::Path) -> Option<String> {
+    match std::fs::read_to_string(path) {
+        Ok(boot) => {
+            let boot = boot.trim();
+            Some(if boot.is_empty() {
+                "unknown".to_owned()
+            } else {
+                boot.to_owned()
+            })
+        }
+        Err(_) if std::fs::symlink_metadata(path).is_ok() => Some("unknown".to_owned()),
+        Err(_) => None,
+    }
+}
+
 /// `systemctl show` output as key/value pairs.
 struct Properties(Vec<(String, String)>);
 
@@ -185,9 +201,7 @@ impl Snapshot {
                 .collect()
         })
         .unwrap_or_default();
-        let guard = std::fs::read_to_string(guard_marker())
-            .ok()
-            .map(|boot| boot.trim().to_owned());
+        let guard = read_guard_marker(&guard_marker());
         let rss_kib = service
             .get("MainPID")
             .parse::<u32>()
@@ -555,21 +569,25 @@ impl System {
                     break;
                 }
             }
+            let is_start = commands.first().and_then(|c| c.first()).copied() == Some("start");
             match failure {
                 Some(error) => (system.toast)(&format!("Failed: {error}")),
-                None => (system.toast)(success),
+                None => {
+                    // A start is skipped silently when the recovery guard is pending.
+                    let skipped = is_start
+                        && guard_marker().symlink_metadata().is_ok()
+                        && systemctl(&["is-active", SERVICE])
+                            .await
+                            .is_ok_and(|output| output.stdout != "active");
+                    if skipped {
+                        (system.toast)("Start skipped by the recovery guard. Press Reset first.");
+                    } else {
+                        (system.toast)(success);
+                    }
+                }
             }
             system.set_controls_sensitive(true);
             system.refresh();
-            // A start is skipped silently when the recovery guard is pending.
-            if commands[0][0] == "start" && guard_marker().exists() {
-                let skipped = systemctl(&["is-active", SERVICE])
-                    .await
-                    .is_ok_and(|output| output.stdout != "active");
-                if skipped {
-                    (system.toast)("Start skipped by the recovery guard. Press Reset first.");
-                }
-            }
         });
     }
 
@@ -741,5 +759,18 @@ mod tests {
     fn matching_versions_are_reported_once() {
         let text = snapshot("active", "success", None).version_summary();
         assert!(!text.contains("differ"), "{text}");
+    }
+
+    #[test]
+    fn guard_marker_detects_missing_empty_and_valid_files() {
+        let dir = std::env::temp_dir().join(format!("zdesk-sys-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("startup-pending");
+        assert_eq!(read_guard_marker(&marker), None);
+        std::fs::write(&marker, "\n").unwrap();
+        assert_eq!(read_guard_marker(&marker).as_deref(), Some("unknown"));
+        std::fs::write(&marker, "boot-1234\n").unwrap();
+        assert_eq!(read_guard_marker(&marker).as_deref(), Some("boot-1234"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,4 @@
-# zDesk 0.1.3: the same visual layout appears on each active monitor.
+# zDesk configuration: the same visual layout appears on each active monitor.
 # The original 0.1 config remains valid and keeps its clock-only display.
 
 # Theme overlays runtime colors. Default keeps every color defined below.

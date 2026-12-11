@@ -186,7 +186,7 @@ fn main() {
         if let Some(window) = about_app.active_window() {
             let dialog = adw::AboutDialog::builder()
                 .application_name("zDesk")
-                .application_icon("preferences-system")
+                .application_icon("id.lamayuda.zDesk.Settings")
                 .developer_name("Azis Lamayuda")
                 .version(env!("CARGO_PKG_VERSION"))
                 .comments("Created by Azis Lamayuda")
@@ -208,6 +208,10 @@ fn main() {
 }
 
 fn build_window(app: &adw::Application) {
+    if let Some(window) = app.active_window() {
+        window.present();
+        return;
+    }
     let store = match Store::open() {
         Ok(store) => store,
         Err(error) => {
@@ -631,7 +635,7 @@ fn add_theme_preview(
                 3 => ("#F2EBFF", "#DB56EF"),
                 _ => (base_text.as_str(), base_accent.as_str()),
             };
-            let rings = if show_rings.as_ref().is_none_or(|row| row.is_active()) {
+            let rings = if show_rings.as_ref().is_some_and(|row| row.is_active()) {
                 format!("  <span foreground='{accent}'>CPU  TEMP  RAM</span>")
             } else {
                 String::new()

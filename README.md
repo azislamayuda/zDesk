@@ -11,11 +11,11 @@ zDesk is a lightweight desktop widget for Ubuntu GNOME, similar to Conky, writte
 
 The widget is a small native process with transparent, click-through windows on every monitor. A separate GTK4/libadwaita app, **zDesk Settings**, edits the configuration and controls autostart. GTK is never loaded into the widget itself.
 
-**Version:** 0.1.6 · **Author:** Azis Lamayuda · **License:** [MIT](LICENSE) · **History:** [CHANGELOG.md](CHANGELOG.md)
+**Version:** 0.1.7 · **Author:** Azis Lamayuda · **License:** [MIT](LICENSE) · **History:** [CHANGELOG.md](CHANGELOG.md)
 
 ## Requirements
 
-zDesk 0.1.6 was tested on:
+zDesk 0.1.7 was tested on:
 
 - Ubuntu 26.04.1 LTS
 - GNOME Shell 50.1, Wayland session with XWayland
@@ -168,7 +168,7 @@ The zDesk service and timer are unchanged; the settings app does not start autom
 zdesk --version
 ```
 
-Expected: `zDesk 0.1.6`. If the shell reports `command not found`, log out and back in so that `~/.local/bin` is on your `PATH`.
+Expected: `zDesk 0.1.7`. If the shell reports `command not found`, log out and back in so that `~/.local/bin` is on your `PATH`.
 
 ```bash
 zdesk --check-config
@@ -327,8 +327,8 @@ The rest of the window edits the theme, clock, weekday labels, greeting, positio
 
 | File | Purpose |
 | --- | --- |
-| `~/.config/zdesk/config.toml` | The configuration the widget reads. |
-| `~/.config/zdesk/example.toml` | An untouched copy of `config/default.toml`, for reference. |
+| `~/.config/zdesk/config.toml` | The configuration the widget reads. Settings keeps up to 5 recent `config.toml.bak-*` backups on save. |
+| `~/.config/zdesk/example.toml` | An untouched copy of `config/default.toml`, refreshed on install for reference. |
 
 The file is TOML and must keep all of its sections; a file with only a few sections is rejected (`missing [window] section`). Edit values inside the full file, either in zDesk Settings or in a text editor. Changes take effect after a restart of the widget (Settings does this on **Save & Apply**).
 
@@ -464,7 +464,7 @@ cargo test --manifest-path settings/Cargo.toml --locked
 cargo build --manifest-path settings/Cargo.toml --release --locked
 ```
 
-The release widget binary for 0.1.6 is 681,264 bytes (built with Rust 1.100.1; size depends on the toolchain).
+The release widget binary for 0.1.7 is 681,360 bytes (built with Rust 1.100.1; size depends on the toolchain).
 
 - `bash scripts/benchmark.sh 60` samples the running widget's CPU and memory from `/proc` for 60 seconds, and Conky's too if it is running. Results depend on the machine and monitor setup.
 - The `toml` and `tiny-skia` crates are dev-dependencies only: tests compare zDesk's own TOML reader and rasterizer against them. They are not linked into the widget.
