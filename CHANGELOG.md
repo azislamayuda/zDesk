@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.8
+
+Maintenance release. The Rust source, the configuration format and the look of the widget are unchanged.
+
+### Dependencies
+- Both packages: `serde_core` and `serde_derive` 1.0.230 replace the yanked 1.0.229. `libc` is now 0.2.192.
+- Widget: `rustix` 1.1.7. `ttf-parser` stays (unmaintained, no fixed release; it only reads local font files).
+- Settings: `toml_edit` 0.25.22, plus patch updates of indirect dependencies.
+- Built and tested with Rust 1.101.0.
+
+### Documentation
+- The README rollback steps now go back to v0.1.7, which reads the same configuration file. They still pointed to v0.1.5.
+
+### Release workflow
+- `actions/checkout` v7 replaces v6.
+
+### Startup
+- Startup path unchanged: `zdesk.service`, `zdesk.timer`, `login-guard.sh` and the startup guard code were not modified.
+
 ## 0.1.7
 
 ### Audit & Stabilization (2026-12-11, Ubuntu 26.04.1 LTS)

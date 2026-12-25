@@ -11,11 +11,11 @@ zDesk is a lightweight desktop widget for Ubuntu GNOME, similar to Conky, writte
 
 The widget is a small native process with transparent, click-through windows on every monitor. A separate GTK4/libadwaita app, **zDesk Settings**, edits the configuration and controls autostart. GTK is never loaded into the widget itself.
 
-**Version:** 0.1.7 · **Author:** Azis Lamayuda · **License:** [MIT](LICENSE) · **History:** [CHANGELOG.md](CHANGELOG.md)
+**Version:** 0.1.8 · **Author:** Azis Lamayuda · **License:** [MIT](LICENSE) · **History:** [CHANGELOG.md](CHANGELOG.md)
 
 ## Requirements
 
-zDesk 0.1.7 was tested on:
+zDesk 0.1.8 was tested on:
 
 - Ubuntu 26.04.1 LTS
 - GNOME Shell 50.1, Wayland session with XWayland
@@ -24,7 +24,7 @@ Other distributions, desktops and compositors have not been tested.
 
 To build it you need:
 
-- Rust 1.88 or newer, with Cargo (tested with Rust 1.100.1)
+- Rust 1.88 or newer, with Cargo (tested with Rust 1.101.0)
 - `build-essential` and `pkg-config`
 - for zDesk Settings: GTK 4 and **libadwaita 1.9 or newer** development files (`settings/Cargo.toml` enables the libadwaita `v1_9` feature; tested with GTK 4.22.4 and libadwaita 1.9.1)
 - the font files named in the configuration (see step 2 below)
@@ -168,7 +168,7 @@ The zDesk service and timer are unchanged; the settings app does not start autom
 zdesk --version
 ```
 
-Expected: `zDesk 0.1.7`. If the shell reports `command not found`, log out and back in so that `~/.local/bin` is on your `PATH`.
+Expected: `zDesk 0.1.8`. If the shell reports `command not found`, log out and back in so that `~/.local/bin` is on your `PATH`.
 
 ```bash
 zdesk --check-config
@@ -275,14 +275,14 @@ OnActiveSec=30s
 
 ### Rolling back
 
-To go back to the previous release, install the `v0.1.5` tag from your clone:
+To go back to the previous release, install the `v0.1.7` tag from your clone:
 
 ```bash
 git fetch --tags
 ```
 
 ```bash
-git checkout v0.1.5
+git checkout v0.1.7
 ```
 
 ```bash
@@ -291,7 +291,7 @@ bash scripts/install.sh
 
 Run `bash scripts/install-settings.sh` as well if you want Settings at the same version; otherwise Settings warns that the versions differ. Then turn autostart on again from Settings. To return to the latest code later, run `git checkout main`.
 
-If your config contains `enabled` under `[rings]` (written by **Show rings** in Settings), delete that line before installing v0.1.5, or the older widget rejects the file.
+v0.1.7 reads the same configuration file, so nothing in it needs to change.
 
 **Do not roll back to v0.1.3.** Its 2-second start could be the program that woke Xwayland right after login, which caused the Xwayland crashes and forced logouts fixed in 0.1.4.
 
@@ -348,7 +348,7 @@ A preset colors the clock, weekday labels and dots, greeting text and name, and 
 
 Clock format, set in `[clock]`: `24h` (default) or `12h` (shows AM/PM and shrinks to fit).
 
-Rings, set in `[rings]`: `enabled = false` hides the rings. The widget then creates no ring window, reads no sensor files and does not load the ring font; the other ring settings stay in the file for later. Without the key, or with `enabled = true`, the rings are shown. zDesk 0.1.5 and older reject the `enabled` key, so remove that line before rolling back.
+Rings, set in `[rings]`: `enabled = false` hides the rings. The widget then creates no ring window, reads no sensor files and does not load the ring font; the other ring settings stay in the file for later. Without the key, or with `enabled = true`, the rings are shown. zDesk 0.1.5 and older reject the `enabled` key, so remove that line before installing one of those versions.
 
 Example: change these lines in your existing `config.toml` for the Nord theme, a 12-hour clock and your own name:
 
@@ -464,7 +464,7 @@ cargo test --manifest-path settings/Cargo.toml --locked
 cargo build --manifest-path settings/Cargo.toml --release --locked
 ```
 
-The release widget binary for 0.1.7 is 681,360 bytes (built with Rust 1.100.1; size depends on the toolchain).
+The release widget binary for 0.1.8 is 679,328 bytes (built with Rust 1.101.0; size depends on the toolchain).
 
 - `bash scripts/benchmark.sh 60` samples the running widget's CPU and memory from `/proc` for 60 seconds, and Conky's too if it is running. Results depend on the machine and monitor setup.
 - The `toml` and `tiny-skia` crates are dev-dependencies only: tests compare zDesk's own TOML reader and rasterizer against them. They are not linked into the widget.
